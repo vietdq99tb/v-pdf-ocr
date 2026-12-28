@@ -335,6 +335,14 @@ def verify_outputs(
         pdf_readable = False
         pdf_nfc_clean = True
         bytes_written = 0
+        alignment_audit = {
+            "checked_pages": 0,
+            "out_of_bounds_pages": [],
+            "max_overflow_pt": 0.0,
+            "sampled_ink_pages": [],
+            "word_core_ink_hit_rate": None,
+            "passed": False,
+        }
 
         if not out_pdf_path.is_file() or out_pdf_path.stat().st_size <= 0:
             errors.append(f"Tệp PDF đầu ra không tồn tại hoặc rỗng: {out_pdf_path}")

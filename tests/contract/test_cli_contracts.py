@@ -964,15 +964,25 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     assert run_res.returncode == 0, run_res.stderr
     valid_out_pdf = tmp_path / "drop_audit_src_ocr.pdf"
 
-    # 1. No outputs specified -> Exit 6 & zero_silent_drops is False
+    # 1. No outputs specified -> Exit 6 & zero_silent_drops is False & alignment_audit is None
     r_none = _run_cli(["verify", "--source-pdf", str(src)], env_extra=env)
     assert r_none.returncode == 6
     rec_none = json.loads(r_none.stdout)
     validate_against_schema(rec_none, "VerificationReceipt")
     assert rec_none["status"] == "FAIL"
     assert rec_none["zero_silent_drops"] is False
+    assert rec_none["alignment_audit"] is None
 
-    # 2. Missing PDF output -> Exit 6 & zero_silent_drops is False
+    expected_failed_audit = {
+        "checked_pages": 0,
+        "out_of_bounds_pages": [],
+        "max_overflow_pt": 0.0,
+        "sampled_ink_pages": [],
+        "word_core_ink_hit_rate": None,
+        "passed": False,
+    }
+
+    # 2. Missing PDF output -> Exit 6 & zero_silent_drops is False & failed non-null alignment_audit
     r_missing_pdf = _run_cli(
         ["verify", "--source-pdf", str(src), "--output-pdf", str(tmp_path / "does_not_exist.pdf")],
         env_extra=env,
@@ -982,8 +992,9 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     validate_against_schema(rec_missing_pdf, "VerificationReceipt")
     assert rec_missing_pdf["status"] == "FAIL"
     assert rec_missing_pdf["zero_silent_drops"] is False
+    assert rec_missing_pdf["alignment_audit"] == expected_failed_audit
 
-    # 3. Empty (0-byte) PDF output -> Exit 6 & zero_silent_drops is False
+    # 3. Empty (0-byte) PDF output -> Exit 6 & zero_silent_drops is False & failed non-null alignment_audit
     empty_pdf = tmp_path / "empty_out.pdf"
     empty_pdf.write_bytes(b"")
     r_empty_pdf = _run_cli(
@@ -995,8 +1006,9 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     validate_against_schema(rec_empty_pdf, "VerificationReceipt")
     assert rec_empty_pdf["status"] == "FAIL"
     assert rec_empty_pdf["zero_silent_drops"] is False
+    assert rec_empty_pdf["alignment_audit"] == expected_failed_audit
 
-    # 4. Unreadable/corrupt PDF output -> Exit 6 & zero_silent_drops is False
+    # 4. Unreadable/corrupt PDF output -> Exit 6 & zero_silent_drops is False & failed non-null alignment_audit
     corrupt_pdf = tmp_path / "corrupt_out.pdf"
     corrupt_pdf.write_bytes(b"NOT_A_VALID_PDF_STREAM")
     r_corrupt_pdf = _run_cli(
@@ -1008,6 +1020,31 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     validate_against_schema(rec_corrupt_pdf, "VerificationReceipt")
     assert rec_corrupt_pdf["status"] == "FAIL"
     assert rec_corrupt_pdf["zero_silent_drops"] is False
+    assert rec_corrupt_pdf["alignment_audit"] == expected_failed_audit
+
+    # 4b. Valid PDF header with 0 pages -> Exit 6 & zero_silent_drops is False & failed non-null alignment_audit
+    zero_page_pdf = tmp_path / "zero_page_out.pdf"
+    zero_page_pdf.write_bytes(
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n"
+        b"xref\n0 3\n"
+        b"0000000000 65535 f \n"
+        b"0000000009 00000 n \n"
+        b"0000000058 00000 n \n"
+        b"trailer << /Size 3 /Root 1 0 R >>\n"
+        b"startxref\n111\n%%EOF\n"
+    )
+    r_zero_pdf = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(zero_page_pdf)],
+        env_extra=env,
+    )
+    assert r_zero_pdf.returncode == 6
+    rec_zero_pdf = json.loads(r_zero_pdf.stdout)
+    validate_against_schema(rec_zero_pdf, "VerificationReceipt")
+    assert rec_zero_pdf["status"] == "FAIL"
+    assert rec_zero_pdf["zero_silent_drops"] is False
+    assert rec_zero_pdf["alignment_audit"] == expected_failed_audit
 
     # 5. Truncated PDF (1 page instead of 2) in BOTH non-split and --expect-split-2up modes
     trunc_pdf = tmp_path / "truncated_1p.pdf"
@@ -1041,7 +1078,7 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     assert rec_oob["zero_silent_drops"] is False
     assert any("vượt quá" in err for err in rec_oob["errors"])
 
-    # 7. Missing text deliverable -> Exit 6 & zero_silent_drops is False
+    # 7. Missing text deliverable -> Exit 6 & zero_silent_drops is False & alignment_audit is None
     r_missing_md = _run_cli(
         ["verify", "--source-pdf", str(src), "--output-text", str(tmp_path / "missing.md")],
         env_extra=env,
@@ -1051,8 +1088,9 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     validate_against_schema(rec_missing_md, "VerificationReceipt")
     assert rec_missing_md["status"] == "FAIL"
     assert rec_missing_md["zero_silent_drops"] is False
+    assert rec_missing_md["alignment_audit"] is None
 
-    # 8. Empty (0-byte) text deliverable -> Exit 6 & zero_silent_drops is False
+    # 8. Empty (0-byte) text deliverable -> Exit 6 & zero_silent_drops is False & alignment_audit is None
     empty_md = tmp_path / "empty.md"
     empty_md.write_bytes(b"")
     r_empty_md = _run_cli(
@@ -1064,8 +1102,9 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     validate_against_schema(rec_empty_md, "VerificationReceipt")
     assert rec_empty_md["status"] == "FAIL"
     assert rec_empty_md["zero_silent_drops"] is False
+    assert rec_empty_md["alignment_audit"] is None
 
-    # 9. Unreadable (invalid UTF-8) text deliverable -> Exit 6 & zero_silent_drops is False
+    # 9. Unreadable (invalid UTF-8) text deliverable -> Exit 6 & zero_silent_drops is False & alignment_audit is None
     bad_utf8_md = tmp_path / "bad_utf8.md"
     bad_utf8_md.write_bytes(b"\xff\xfe\x80\x81")
     r_bad_md = _run_cli(
@@ -1077,6 +1116,7 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     validate_against_schema(rec_bad_md, "VerificationReceipt")
     assert rec_bad_md["status"] == "FAIL"
     assert rec_bad_md["zero_silent_drops"] is False
+    assert rec_bad_md["alignment_audit"] is None
 
 
 def test_us1_invalid_explicit_vpdf_font_path_aborts_early_exit_2(
