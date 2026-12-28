@@ -403,25 +403,28 @@ def _probe_nvidia_gpu() -> tuple[bool, str | None, float | None]:
     return False, None, None
 
 
-def _check_local_models_cached(profile: str) -> bool:
-    """Check whether VietOCR model weights for the profile appear cached locally."""
-    model_name = "vgg_transformer.pth" if profile == "accurate" else "vgg_seq2seq.pth"
-    candidates: list[Path] = [
-        Path.home() / ".cache" / "vietocr" / model_name,
-        cs.get_cache_root().parent / "models" / model_name,
-        Path(os.environ.get("TEMP", "")) / model_name if os.environ.get("TEMP") else Path(""),
-    ]
-    # Also check standard tempfile dir where vietocr downloads weights by default
-    import tempfile as _tf
+MIN_VIETOCR_WEIGHT_BYTES = 1_000_000
 
-    candidates.append(Path(_tf.gettempdir()) / model_name)
-    for c in candidates:
+
+def find_cached_vietocr_weight(profile: str) -> Path | None:
+    """Locate a valid persistent cached VietOCR weight file (> 1 MB) for the profile."""
+    weight_name = "vgg_transformer.pth" if profile == "accurate" else "vgg_seq2seq.pth"
+    candidates: list[Path] = [
+        cs.get_cache_root().parent / "models" / weight_name,
+        Path.home() / ".cache" / "vietocr" / weight_name,
+    ]
+    for cand in candidates:
         try:
-            if c and c.is_file() and c.stat().st_size > 1024:
-                return True
+            if cand.is_file() and cand.stat().st_size > MIN_VIETOCR_WEIGHT_BYTES:
+                return cand
         except OSError:
             continue
-    return False
+    return None
+
+
+def _check_local_models_cached(profile: str) -> bool:
+    """Check whether VietOCR model weights for the profile appear cached locally."""
+    return find_cached_vietocr_weight(profile) is not None
 
 
 def probe_runtime_readiness(profile: str = "balanced") -> dict[str, Any]:

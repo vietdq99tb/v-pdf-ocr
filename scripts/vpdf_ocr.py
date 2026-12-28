@@ -155,6 +155,29 @@ def _populate_non_ocr_cache_entries(
     return populated
 
 
+_UV_OFFLINE_RETRY_MARKERS: tuple[str, ...] = (
+    "network connectivity is disabled",
+    "because the cache is empty",
+    "no solution found when resolving",
+    "failed to fetch",
+    "failed to download",
+    "could not connect",
+    "not found in cache",
+    "not found in the cache",
+    "are missing from the cache",
+    "needs to be downloaded",
+    "offline mode",
+)
+
+
+def _is_uv_offline_resolution_failure(stderr: str | None, stdout: str | None) -> bool:
+    """Return True only for explicit uv offline/missing-wheel resolution errors before worker execution."""
+    err_blob = f"{stderr or ''}\n{stdout or ''}".lower()
+    if "traceback (most recent call last)" in err_blob:
+        return False
+    return any(marker in err_blob for marker in _UV_OFFLINE_RETRY_MARKERS)
+
+
 def _dispatch_ocr_worker_chunk(
     *,
     pdf_path: Path,
@@ -166,6 +189,7 @@ def _dispatch_ocr_worker_chunk(
     password_env: str | None,
     chunk_out: Path,
     offline: bool = False,
+    force_ocr: bool = False,
 ) -> dict[str, Any]:
     """Run scripts/ocr_engine_worker.py on a single chunk of pages."""
     worker_script = SCRIPT_DIR / "ocr_engine_worker.py"
@@ -190,6 +214,8 @@ def _dispatch_ocr_worker_chunk(
         "--out",
         str(chunk_out),
     ]
+    if force_ocr:
+        common_args.append("--force-ocr")
     if password_env:
         common_args.extend(["--password-env", password_env])
 
@@ -218,18 +244,22 @@ def _dispatch_ocr_worker_chunk(
         env=env,
         check=False,
     )
-    if proc.returncode != 0 and (not use_mock) and offline and uv_bin is not None:
-        err_blob = f"{proc.stderr}\n{proc.stdout}".lower()
-        if any(tok in err_blob for tok in ("offline", "cache", "not found", "resolve", "network")):
-            retry_cmd = [uv_bin, "run", "--python", "3.12", str(worker_script), *common_args]
-            proc = subprocess.run(
-                retry_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=env,
-                check=False,
-            )
+    if (
+        proc.returncode != 0
+        and (not use_mock)
+        and offline
+        and uv_bin is not None
+        and _is_uv_offline_resolution_failure(proc.stderr, proc.stdout)
+    ):
+        retry_cmd = [uv_bin, "run", "--python", "3.12", str(worker_script), *common_args]
+        proc = subprocess.run(
+            retry_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"OCR worker thất bại (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
@@ -570,6 +600,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     password_env=args.password_env,
                     chunk_out=chunk_out,
                     offline=bool(report["runtime_readiness"]["worker_env_ready"]),
+                    force_ocr=bool(args.force_ocr),
                 )
             except Exception as exc:
                 cs.emit_json_stdout(

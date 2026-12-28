@@ -160,7 +160,7 @@ def _audit_pdf_alignment(
         pnum = idx + 1
         checked_pages += 1
         page = out_doc[idx]
-        crop = pymupdf.Rect(page.cropbox)
+        crop = pymupdf.Rect(page.rect)
         try:
             words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
         except Exception:

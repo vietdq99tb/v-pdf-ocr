@@ -1171,8 +1171,9 @@ def test_us2_force_ocr_probe_run_cache_invalidation_and_safety_gates(
     assert rep_f["cache_status"]["uncached_ocr_pages"] == 2
 
     # Run WITH --force-ocr: re-OCRs ONLY p1 & p2 (newly_ocred_pages == 2), reuses p3 & p4 (cached_pages_reused == 2)
+    forced_out = tmp_path / "forced_out.pdf"
     r_rforce = _run_cli(
-        ["run", "--pdf", str(mixed_pdf), "--format", "pdf", "--force-ocr", "--out-pdf", str(tmp_path / "forced_out.pdf")],
+        ["run", "--pdf", str(mixed_pdf), "--format", "pdf", "--force-ocr", "--out-pdf", str(forced_out)],
         env_extra=env,
     )
     assert r_rforce.returncode == 0, f"stderr={r_rforce.stderr}\nstdout={r_rforce.stdout}"
@@ -1181,6 +1182,26 @@ def test_us2_force_ocr_probe_run_cache_invalidation_and_safety_gates(
     assert rec_f["status"] == "PASS"
     assert rec_f["newly_ocred_pages"] == 2
     assert rec_f["cached_pages_reused"] == 2
+
+    # T026: Verify cached entries for forced p1 & p2 persist routing_mode='corrupt_prior_ocr'
+    # and forced_out.pdf stripped prior clean_unicode/legacy_vn text (zero duplicate old text).
+    mixed_sha16 = cs.sha256_file(mixed_pdf)[:16]
+    mixed_cdir = cs.get_doc_cache_dir(mixed_sha16, "balanced", create=False)
+    for forced_pnum in (1, 2):
+        forced_entry = cs.load_page_cache_entry(mixed_cdir, forced_pnum)
+        assert forced_entry is not None
+        assert forced_entry["routing_mode"] == "corrupt_prior_ocr"
+        assert forced_entry["legacy_encoding"] is None
+    with pymupdf.open(str(forced_out)) as fdoc:
+        p1_text = fdoc[0].get_text("text")
+        p2_text = fdoc[1].get_text("text")
+        assert "Trang chữ sạch gốc số một" not in p1_text
+        assert "CHƯƠNG 1: NỘI DUNG NHẬN DẠNG TIẾNG VIỆT" in p1_text
+        # Old TCVN3 raw line "B¸o c¸o..." / "(1)" must be stripped cleanly on page 2
+        assert "B\xb8o" not in p2_text
+        assert "c\xac" not in p2_text
+        assert "(1)" not in p2_text
+        assert "CHƯƠNG 2: NỘI DUNG NHẬN DẠNG TIẾNG VIỆT" in p2_text
 
     # Second probe --force-ocr now sees p1 & p2 as resumable corrupt_prior_ocr cache hits!
     r_pforce2 = _run_cli(["probe", "--pdf", str(mixed_pdf), "--force-ocr"], env_extra=env)
@@ -1374,6 +1395,301 @@ def test_us4_alignment_audit_pass_fail_null_and_in_place_rollback(
     assert rec_ip_fail["source_untouched"] is True
     assert src_shift.read_bytes() == shift_orig_bytes
     assert not list(tmp_path.glob("*.tmp.pdf"))
+
+
+def test_t027_verifier_alignment_audit_rotated_90_and_270_pages(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T027 (FR-010): _audit_pdf_alignment MUST check against derotated page.rect (not unrotated
+    page.cropbox) so valid OCRed /Rotate 90 and /Rotate 270 pages pass alignment_audit without
+    false-positive Exit Code 6.
+    """
+    import _verifier as verifier
+    from conftest import _write_unicode_lines
+
+    rot_pdf = tmp_path / "rotated_90_270.pdf"
+    rot_out = tmp_path / "rotated_90_270_ocr.pdf"
+
+    # Build a 2-page PDF with /Rotate 90 (p1) and /Rotate 270 (p2):
+    # - unrotated cropbox = 595 x 842 pt
+    # - derotated page.rect = 842 x 595 pt
+    # Paint dark text-like ink inside derotated [100..780, 90..112] and embed OCR line across it
+    # so the right end (x > 595) overflows unrotated cropbox by > 170 pt while staying inside page.rect.
+    sample_line = "Đây là dòng chữ tiếng Việt hợp lệ trải dài qua vùng x lớn hơn 595 trên trang xoay ngang."
+    doc = pymupdf.open()
+    for rot_deg in (90, 270):
+        page = doc.new_page(width=595.0, height=842.0)
+        page.set_rotation(rot_deg)
+        assert page.rotation == rot_deg
+        assert page.cropbox.x1 == 595.0
+        assert page.rect.x1 == 842.0
+        # Draw horizontal ink band spanning x=80..790, y=82..118 in derotated page.rect space
+        # by transforming with page.derotation_matrix into unrotated content stream coords.
+        ink_rect = pymupdf.Rect(80.0, 82.0, 790.0, 118.0) * page.derotation_matrix
+        page.draw_rect(ink_rect, color=None, fill=(0.0, 0.0, 0.0))
+        # Extra ink lines to stay well above the 0.002 dark-pixel threshold at 96 DPI
+        for ry in (150.0, 200.0, 250.0):
+            page.draw_rect(
+                pymupdf.Rect(80.0, ry, 720.0, ry + 18.0) * page.derotation_matrix,
+                color=None,
+                fill=(0.1, 0.1, 0.1),
+            )
+    doc.save(str(rot_pdf), garbage=4, deflate=True)
+    doc.close()
+
+    rot_sha16 = cs.sha256_file(rot_pdf)[:16]
+    cdir = cs.get_doc_cache_dir(rot_sha16, "balanced", create=True)
+    with pymupdf.open(str(rot_pdf)) as out_doc:
+        for p_idx, rot_deg in ((0, 90), (1, 270)):
+            page = out_doc[p_idx]
+            _write_unicode_lines(
+                page,
+                [(200.0, 104.0, sample_line, 13.0)],
+                render_mode=3,
+            )
+            # Confirm words genuinely extend past unrotated cropbox.x1 (595 pt) while inside page.rect (842 pt)
+            words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
+            max_wx1 = max(w[2] for w in words)
+            assert max_wx1 > page.cropbox.x1 + 50.0
+            assert max_wx1 <= page.rect.x1
+
+            cs.save_page_cache_entry(
+                cdir,
+                {
+                    "schema_version": "1.0",
+                    "doc_sha256_16": rot_sha16,
+                    "profile": "balanced",
+                    "page_num": p_idx + 1,
+                    "routing_mode": "scanned_image",
+                    "legacy_encoding": None,
+                    "width_pt": round(float(page.rect.width), 2),
+                    "height_pt": round(float(page.rect.height), 2),
+                    "rotation_deg": rot_deg,
+                    "is_2up_spread": False,
+                    "lines": [
+                        {
+                            "bbox_pt": [200.0, 88.0, round(max_wx1, 2), 110.0],
+                            "quad_pt": None,
+                            "angle_deg": 0.0,
+                            "text_nfc": sample_line,
+                            "confidence": 0.96,
+                            "column_index": 0,
+                        }
+                    ],
+                    "mean_confidence": 0.96,
+                    "complexity_flags": [],
+                    "vision_override": None,
+                    "updated_at_utc": cs.utc_now_iso(),
+                },
+            )
+        out_doc.save(str(rot_out), garbage=4, deflate=True)
+
+    rec = verifier.verify_outputs(
+        source_pdf=rot_pdf,
+        output_pdf=rot_out,
+        profile="balanced",
+        cache_dir=cdir,
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec, "VerificationReceipt")
+    assert rec["status"] == "PASS", f"Unexpected FAIL: {rec['errors']}"
+    assert rec["exit_code"] == 0
+    assert rec["alignment_audit"] is not None
+    assert rec["alignment_audit"]["passed"] is True
+    assert rec["alignment_audit"]["checked_pages"] == 2
+    assert rec["alignment_audit"]["out_of_bounds_pages"] == []
+    assert rec["alignment_audit"]["max_overflow_pt"] == 0.0
+    assert rec["alignment_audit"]["word_core_ink_hit_rate"] is not None
+    assert rec["alignment_audit"]["word_core_ink_hit_rate"] >= 0.60
+
+
+def test_t028_dispatch_ocr_worker_offline_flag_and_narrow_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T028 (FR-001): _dispatch_ocr_worker_chunk MUST pass --offline when offline=True (worker_env_ready),
+    MUST NOT retry without --offline on generic runtime worker errors (FileNotFoundError, cuda.empty_cache,
+    Traceback), and MUST retry without --offline ONLY on explicit uv offline/missing-wheel resolution errors.
+    """
+    import _pdf_audit as audit
+
+    monkeypatch.setenv("VPDF_OCR_MOCK_BACKEND", "0")
+    monkeypatch.setattr(audit, "_find_uv_binary", lambda: "uv")
+
+    pdf_path = tmp_path / "dummy.pdf"
+    cache_dir = tmp_path / "cache"
+    chunk_out = tmp_path / "chunk_0001.json"
+
+    # 1. Worker runtime errors containing generic words ('cache', 'not found', 'resolve', 'network')
+    #    MUST NOT trigger an online retry.
+    for fake_stderr in (
+        "FileNotFoundError: [Errno 2] No such file or directory: model not found",
+        "AttributeError: module 'torch.cuda' has no attribute 'empty_cache'",
+        "Traceback (most recent call last):\n  RuntimeError: failed to fetch token inside worker",
+        "RuntimeError: network interface reset during inference",
+        "ValueError: cannot resolve page rotation angle",
+    ):
+        calls: list[list[str]] = []
+
+        def _fake_run_no_retry(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=fake_stderr)
+
+        monkeypatch.setattr(subprocess, "run", _fake_run_no_retry)
+        with pytest.raises(RuntimeError, match="OCR worker thất bại"):
+            vpdf_ocr._dispatch_ocr_worker_chunk(
+                pdf_path=pdf_path,
+                chunk_pages=[1],
+                profile="balanced",
+                cache_dir=cache_dir,
+                device="cpu",
+                batch_size=8,
+                password_env=None,
+                chunk_out=chunk_out,
+                offline=True,
+                force_ocr=True,
+            )
+        assert len(calls) == 1, f"Unexpected online retry for stderr={fake_stderr!r}: {calls}"
+        assert "--offline" in calls[0]
+        assert "--force-ocr" in calls[0]
+
+    # 2. Explicit uv offline resolution failure MUST retry once without --offline.
+    for uv_err in (
+        "error: Failed to fetch: `https://pypi.org/simple/pymupdf/`\n  Caused by: Network connectivity is disabled",
+        "error: No solution found when resolving dependencies (because the cache is empty)",
+        "error: Failed to download `torch==2.14.1+cu126`",
+    ):
+        calls_retry: list[list[str]] = []
+
+        def _fake_run_retry(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls_retry.append(list(cmd))
+            if "--offline" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=uv_err)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"status": "OK"}', stderr="")
+
+        monkeypatch.setattr(subprocess, "run", _fake_run_retry)
+        res = vpdf_ocr._dispatch_ocr_worker_chunk(
+            pdf_path=pdf_path,
+            chunk_pages=[1],
+            profile="balanced",
+            cache_dir=cache_dir,
+            device="cpu",
+            batch_size=8,
+            password_env=None,
+            chunk_out=chunk_out,
+            offline=True,
+        )
+        assert res == {"status": "OK"}
+        assert len(calls_retry) == 2
+        assert "--offline" in calls_retry[0]
+        assert "--offline" not in calls_retry[1]
+
+
+def test_t029_model_cache_lookup_and_weight_reuse_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T029 (FR-001): _check_local_models_cached and _ensure_persistent_vietocr_weights MUST share
+    exact candidate paths (models/ + ~/.cache/vietocr/, skipping volatile %TEMP%) and > 1_000_000 byte threshold.
+    """
+    import urllib.request
+    import _pdf_audit as audit
+    import ocr_engine_worker as worker
+
+    fake_home = tmp_path / "fake_home"
+    fake_temp = tmp_path / "fake_temp"
+    fake_cache = tmp_path / "localappdata" / "cache"
+    for d in (fake_home, fake_temp, fake_cache):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("VPDF_CACHE_DIR", str(fake_cache))
+    monkeypatch.setenv("TEMP", str(fake_temp))
+
+    def _forbid_urlopen(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"Unexpected network download attempt: {args!r}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    # 1. Volatile %TEMP% weight (even > 1 MB) MUST NOT count as persistent cache
+    temp_weight = fake_temp / "vgg_seq2seq.pth"
+    temp_weight.write_bytes(b"T" * 1_100_000)
+    assert audit._check_local_models_cached("balanced") is False
+
+    # 2. Tiny 2 KB corrupt stub in ~/.cache/vietocr/ MUST return models_ready=False
+    home_vietocr = fake_home / ".cache" / "vietocr"
+    home_vietocr.mkdir(parents=True, exist_ok=True)
+    home_weight = home_vietocr / "vgg_seq2seq.pth"
+    home_weight.write_bytes(b"X" * 2048)
+    assert audit._check_local_models_cached("balanced") is False
+    assert audit.find_cached_vietocr_weight("balanced") is None
+
+    # 3. Valid > 1 MB weight in ~/.cache/vietocr/ MUST report models_ready=True AND be reused with 0 urlopen calls
+    home_weight.write_bytes(b"W" * 1_050_000)
+    assert audit._check_local_models_cached("balanced") is True
+    cfg = worker._build_builtin_vietocr_config("balanced")
+    worker._ensure_persistent_vietocr_weights("balanced", cfg)
+    assert Path(cfg["weights"]).resolve() == home_weight.resolve()
+
+
+def test_t030_verifier_zero_area_nonfinite_and_16_page_ink_cap(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T030 (FR-013): Verify zero-area / non-finite word bboxes trigger FAIL Exit Code 6 AND
+    a > 16-page scanned PDF caps alignment_audit.sampled_ink_pages at exactly 16 stratified pages.
+    """
+    import _verifier as verifier
+
+    # 1. Zero-area and non-finite (NaN) word bounding boxes -> FAIL Exit Code 6
+    src_1p = make_scanned_pdf(tmp_path / "geom_bad_1p.pdf", page_texts=[["Trang kiểm định"]], dpi=72)
+    orig_get_text = pymupdf.Page.get_text
+    for label, fake_word in (
+        ("zero_area", (50.0, 50.0, 50.0, 62.0, "ZeroW", 0, 0, 0)),
+        ("nan_coord", (float("nan"), 50.0, 120.0, 62.0, "NanW", 0, 0, 0)),
+    ):
+        def _fake_get_text(self: pymupdf.Page, option: str = "text", *args: object, **kwargs: object) -> object:
+            if option == "words":
+                return [fake_word]
+            return orig_get_text(self, option, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pymupdf.Page, "get_text", _fake_get_text)
+            rec_bad = verifier.verify_outputs(
+                source_pdf=src_1p,
+                output_pdf=src_1p,
+                profile="balanced",
+                clean_temp_on_pass=False,
+            )
+        validate_against_schema(rec_bad, "VerificationReceipt")
+        assert rec_bad["status"] == "FAIL", f"Expected FAIL for {label}"
+        assert rec_bad["exit_code"] == 6, f"Expected Exit 6 for {label}"
+        assert rec_bad["alignment_audit"]["passed"] is False
+        assert rec_bad["alignment_audit"]["out_of_bounds_pages"] == [1]
+
+    # 2. 20-page scanned PDF (> 16 pages) -> len(sampled_ink_pages) == 16 stratified pages
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    src_20p = make_scanned_pdf(
+        tmp_path / "ink_cap_20p.pdf",
+        page_texts=[[f"CHƯƠNG {i}: TRANG MỰC IN SỐ {i}", f"Nội dung kiểm tra trang {i}."] for i in range(1, 21)],
+        dpi=72,
+    )
+    r_20 = _run_cli(
+        ["run", "--pdf", str(src_20p), "--format", "pdf", "--out-pdf", str(tmp_path / "ink_cap_20p_ocr.pdf")],
+        env_extra=env,
+    )
+    assert r_20.returncode == 0, f"stderr={r_20.stderr}\nstdout={r_20.stdout}"
+    rec_20 = json.loads(r_20.stdout)
+    validate_against_schema(rec_20, "VerificationReceipt")
+    aa_20 = rec_20["alignment_audit"]
+    assert aa_20 is not None
+    assert aa_20["passed"] is True
+    assert aa_20["checked_pages"] == 20
+    assert len(aa_20["sampled_ink_pages"]) == 16
+    assert aa_20["sampled_ink_pages"][0] == 1
+    assert aa_20["sampled_ink_pages"][-1] == 20
+    assert aa_20["sampled_ink_pages"] == sorted(set(aa_20["sampled_ink_pages"]))
 
 
 

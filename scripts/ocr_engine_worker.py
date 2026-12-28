@@ -701,51 +701,55 @@ def _angle_from_rectify_and_skew(rectify_ccw: int, skew_deg: float) -> float:
 
 
 def _ensure_persistent_vietocr_weights(profile: str, config: dict[str, Any]) -> None:
-    """Download VietOCR weights directly over HTTPS into persistent %LOCALAPPDATA%\\v-pdf-ocr\\models\\."""
+    """Reuse persistent cached VietOCR weights (> 1 MB) or download into %LOCALAPPDATA%\\v-pdf-ocr\\models\\."""
     raw_w = config.get("weights")
     if not isinstance(raw_w, str) or not raw_w.startswith(("http://", "https://")):
+        return
+
+    cached = audit.find_cached_vietocr_weight(profile)
+    if cached is not None:
+        config["weights"] = str(cached)
         return
 
     weight_name = "vgg_transformer.pth" if profile == "accurate" else "vgg_seq2seq.pth"
     models_dir = cs.get_cache_root().parent / "models"
     dest = models_dir / weight_name
 
-    if not (dest.is_file() and dest.stat().st_size > 1_000_000):
-        models_dir.mkdir(parents=True, exist_ok=True)
-        urls: list[str] = [f"https://vocr.vn/data/vietocr/{weight_name}"]
-        if raw_w not in urls:
-            urls.append(raw_w)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    urls: list[str] = [f"https://vocr.vn/data/vietocr/{weight_name}"]
+    if raw_w not in urls:
+        urls.append(raw_w)
 
-        last_exc: Exception | None = None
-        for url in urls:
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{weight_name}.", suffix=".tmp", dir=str(models_dir))
-            tmp_path = Path(tmp_name)
+    last_exc: Exception | None = None
+    for url in urls:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{weight_name}.", suffix=".tmp", dir=str(models_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            written = 0
+            with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_fh:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+                    written += len(chunk)
+                out_fh.flush()
+            if written <= audit.MIN_VIETOCR_WEIGHT_BYTES:
+                raise RuntimeError(f"Downloaded weight file too small ({written} bytes) from {url}")
+            os.replace(str(tmp_path), str(dest))
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                written = 0
-                with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_fh:
-                    while True:
-                        chunk = resp.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        out_fh.write(chunk)
-                        written += len(chunk)
-                    out_fh.flush()
-                if written <= 1_000_000:
-                    raise RuntimeError(f"Downloaded weight file too small ({written} bytes) from {url}")
-                os.replace(str(tmp_path), str(dest))
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        if last_exc is not None:
-            raise RuntimeError(
-                f"Không thể tải trọng số VietOCR ({weight_name}) vào {dest}: {last_exc}"
-            ) from last_exc
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if last_exc is not None:
+        raise RuntimeError(
+            f"Không thể tải trọng số VietOCR ({weight_name}) vào {dest}: {last_exc}"
+        ) from last_exc
 
     config["weights"] = str(dest)
 
@@ -1178,6 +1182,7 @@ def process_pages(
     device: str = "auto",
     batch_size: int = 24,
     password_env: str | None = None,
+    force_ocr: bool = False,
 ) -> dict[str, Any]:
     """Run optical OCR on requested pages and persist atomic PageCacheEntry files immediately."""
     doc, _enc = audit.open_pdf_with_password(pdf_path, password_env=password_env)
@@ -1198,7 +1203,11 @@ def process_pages(
                 continue
             page = doc[pnum - 1]
             mode, legacy_enc, _metrics = vn.classify_page_text_health(page)
-            routing_mode = mode if mode in ("scanned_image", "corrupt_prior_ocr", "blank") else "scanned_image"
+            if force_ocr and mode in ("clean_unicode", "legacy_vn"):
+                routing_mode = "corrupt_prior_ocr"
+                legacy_enc = None
+            else:
+                routing_mode = mode if mode in ("scanned_image", "corrupt_prior_ocr", "blank") else "scanned_image"
 
             if routing_mode == "blank":
                 lines: list[dict[str, Any]] = []
@@ -1258,6 +1267,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--batch-size", type=int, default=24)
     parser.add_argument("--password-env", default=None)
+    parser.add_argument("--force-ocr", action="store_true")
     parser.add_argument("--out", default=None, help="Optional JSON chunk summary output path")
     parser.add_argument(
         "--warmup-only",
@@ -1319,6 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         batch_size=args.batch_size,
         password_env=args.password_env,
+        force_ocr=args.force_ocr,
     )
     if args.out:
         cs.atomic_write_json(Path(args.out), summary)
