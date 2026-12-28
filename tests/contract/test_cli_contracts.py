@@ -1732,5 +1732,224 @@ def test_t030_verifier_zero_area_nonfinite_and_16_page_ink_cap(
     assert aa_20["sampled_ink_pages"] == sorted(set(aa_20["sampled_ink_pages"]))
 
 
+def test_t032_split_2up_alignment_audit_ink_hit_and_passthrough(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T032 (FR-010): _audit_pdf_alignment in --split-2up mode MUST map each output page back to its
+    source PageCacheEntry (2 pages per spread, 1 per non-spread) so OCR split halves are ink-audited
+    (FAIL Exit Code 6 on misaligned overlay) and pass-through clean_unicode pages are not falsely
+    flagged for > 6.0 pt overflow.
+    """
+    import _pdf_layer_writer as writer
+    import _verifier as verifier
+    from conftest import _write_unicode_lines
+
+    spread_w, spread_h = 840.0, 595.0
+    left_lines_spec = [
+        (50.0, 100.0, "CHƯƠNG 1: NỘI DUNG TRANG TRÁI", 14.0),
+        (50.0, 130.0, "Đoạn văn bên trái chứa dấu tiếng Việt ắ ặ ể ỗ ự đ.", 12.0),
+        (50.0, 160.0, "Dòng mực in thứ hai để bảo đảm mật độ mực trên 96 DPI.", 12.0),
+        (50.0, 190.0, "Dòng mực in thứ ba giữ nửa dưới trang trắng hoàn toàn.", 12.0),
+    ]
+    right_lines_spec = [
+        (470.0, 100.0, "CHƯƠNG 2: NỘI DUNG TRANG PHẢI", 14.0),
+        (470.0, 130.0, "Đoạn văn bên phải chứa dấu tiếng Việt ắ ặ ể ỗ ự đ.", 12.0),
+        (470.0, 160.0, "Dòng mực in thứ hai trên trang phải ở nửa trên.", 12.0),
+        (470.0, 190.0, "Dòng mực in thứ ba giữ vùng lề dưới màu trắng sạch.", 12.0),
+    ]
+    all_specs = left_lines_spec + right_lines_spec
+
+    # Render spread image and measure exact bounding boxes of the rendered lines
+    vec_doc = pymupdf.open()
+    vp = vec_doc.new_page(width=spread_w, height=spread_h)
+    vp.draw_rect(vp.rect, color=None, fill=(1.0, 1.0, 1.0))
+    _write_unicode_lines(vp, all_specs)
+    spread_png = vp.get_pixmap(dpi=120, alpha=False).tobytes("png")
+    measured_lines: list[dict[str, object]] = []
+    for blk in vp.get_text("dict").get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+            if not txt:
+                continue
+            bx0, by0, bx1, by1 = (float(v) for v in ln["bbox"])
+            measured_lines.append(
+                {
+                    "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": txt,
+                    "confidence": 0.96,
+                    "column_index": 0 if bx0 < spread_w * 0.5 else 1,
+                }
+            )
+    vec_doc.close()
+    assert len(measured_lines) >= 8
+
+    def _build_spread_plus_clean_pdf(path: Path) -> Path:
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=spread_w, height=spread_h)
+        p1.insert_image(p1.rect, stream=spread_png)
+        p2 = doc.new_page(width=595.0, height=842.0)
+        # Pass-through clean_unicode page with a word intentionally extending > 6.0 pt past page.rect.x1
+        _write_unicode_lines(
+            p2,
+            [(480.0, 100.0, "TừRấtDàiTrànBiênPhảiHơn6pt", 18.0)],
+            render_mode=0,
+        )
+        doc.save(str(path), garbage=4, deflate=True)
+        doc.close()
+        return path
+
+    # (a) Aligned --split-2up OCR PDF + overflowing pass-through clean_unicode page
+    src_aligned = _build_spread_plus_clean_pdf(tmp_path / "split_2up_aligned_src.pdf")
+    out_aligned = tmp_path / "split_2up_aligned_out.pdf"
+    sha_aligned = cs.sha256_file(src_aligned)[:16]
+    cdir_aligned = cs.get_doc_cache_dir(sha_aligned, "balanced", create=True)
+    entry_p1_aligned = {
+        "schema_version": "1.0",
+        "doc_sha256_16": sha_aligned,
+        "profile": "balanced",
+        "page_num": 1,
+        "routing_mode": "scanned_image",
+        "legacy_encoding": None,
+        "width_pt": spread_w,
+        "height_pt": spread_h,
+        "rotation_deg": 0,
+        "is_2up_spread": True,
+        "lines": measured_lines,
+        "mean_confidence": 0.96,
+        "complexity_flags": [],
+        "vision_override": None,
+        "updated_at_utc": cs.utc_now_iso(),
+    }
+    entry_p2_clean = {
+        "schema_version": "1.0",
+        "doc_sha256_16": sha_aligned,
+        "profile": "balanced",
+        "page_num": 2,
+        "routing_mode": "clean_unicode",
+        "legacy_encoding": None,
+        "width_pt": 595.0,
+        "height_pt": 842.0,
+        "rotation_deg": 0,
+        "is_2up_spread": False,
+        "lines": [],
+        "mean_confidence": 1.0,
+        "complexity_flags": [],
+        "vision_override": None,
+        "updated_at_utc": cs.utc_now_iso(),
+    }
+    cs.save_page_cache_entry(cdir_aligned, entry_p1_aligned)
+    cs.save_page_cache_entry(cdir_aligned, entry_p2_clean)
+
+    writer.write_searchable_pdf(
+        src_aligned,
+        out_aligned,
+        {1: entry_p1_aligned, 2: entry_p2_clean},
+        split_2up=True,
+    )
+    # Inject a word genuinely extending > 6.0 pt past page.rect.x1 on pass-through clean_unicode page 3
+    # (show_pdf_page clips Form XObjects, so injecting directly onto out_aligned[2] simulates an unclipped
+    # pass-through word on a split PDF and proves _audit_pdf_alignment does not false-flag it).
+    out_aligned_patched = tmp_path / "split_2up_aligned_out_patched.pdf"
+    with pymupdf.open(str(out_aligned)) as od:
+        assert od.page_count == 3
+        _write_unicode_lines(
+            od[2],
+            [(520.0, 140.0, "TừVượtBiênPassThroughHơn6pt", 18.0)],
+            render_mode=0,
+        )
+        p3_words = od[2].get_text("words", clip=pymupdf.INFINITE_RECT())
+        assert any(float(w[2]) > od[2].rect.x1 + 6.0 for w in p3_words)
+        od.save(str(out_aligned_patched), garbage=4, deflate=True)
+
+    rec_ok = verifier.verify_outputs(
+        source_pdf=src_aligned,
+        output_pdf=out_aligned_patched,
+        profile="balanced",
+        cache_dir=cdir_aligned,
+        expect_split_2up=True,
+        geometry_mode="split_2up",
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_ok, "VerificationReceipt")
+    assert rec_ok["status"] == "PASS", f"Unexpected FAIL: {rec_ok['errors']}"
+    assert rec_ok["exit_code"] == 0
+    assert rec_ok["page_count_after"] == 3
+    aa_ok = rec_ok["alignment_audit"]
+    assert aa_ok is not None
+    assert aa_ok["passed"] is True
+    assert aa_ok["out_of_bounds_pages"] == []
+    assert len(aa_ok["sampled_ink_pages"]) == 2
+    assert aa_ok["sampled_ink_pages"] == [1, 2]
+    assert aa_ok["word_core_ink_hit_rate"] is not None
+    assert aa_ok["word_core_ink_hit_rate"] >= 0.60
+
+    # (b) Misaligned --split-2up OCR PDF: invisible OCR lines placed on white margin areas inside page.rect
+    src_mis = _build_spread_plus_clean_pdf(tmp_path / "split_2up_misaligned_src.pdf")
+    out_mis = tmp_path / "split_2up_misaligned_out.pdf"
+    sha_mis = cs.sha256_file(src_mis)[:16]
+    cdir_mis = cs.get_doc_cache_dir(sha_mis, "balanced", create=True)
+    misaligned_lines = [
+        {
+            "bbox_pt": [60.0, 500.0, 340.0, 520.0],
+            "quad_pt": None,
+            "angle_deg": 0.0,
+            "text_nfc": "Chữ đặt lệch trên lề trắng nửa trái",
+            "confidence": 0.95,
+            "column_index": 0,
+        },
+        {
+            "bbox_pt": [480.0, 500.0, 760.0, 520.0],
+            "quad_pt": None,
+            "angle_deg": 0.0,
+            "text_nfc": "Chữ đặt lệch trên lề trắng nửa phải",
+            "confidence": 0.95,
+            "column_index": 1,
+        },
+    ]
+    entry_p1_mis = {
+        **entry_p1_aligned,
+        "doc_sha256_16": sha_mis,
+        "lines": misaligned_lines,
+    }
+    entry_p2_mis = {
+        **entry_p2_clean,
+        "doc_sha256_16": sha_mis,
+    }
+    cs.save_page_cache_entry(cdir_mis, entry_p1_mis)
+    cs.save_page_cache_entry(cdir_mis, entry_p2_mis)
+
+    writer.write_searchable_pdf(
+        src_mis,
+        out_mis,
+        {1: entry_p1_mis, 2: entry_p2_mis},
+        split_2up=True,
+    )
+    rec_fail = verifier.verify_outputs(
+        source_pdf=src_mis,
+        output_pdf=out_mis,
+        profile="balanced",
+        cache_dir=cdir_mis,
+        expect_split_2up=True,
+        geometry_mode="split_2up",
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_fail, "VerificationReceipt")
+    assert rec_fail["status"] == "FAIL"
+    assert rec_fail["exit_code"] == 6
+    aa_fail = rec_fail["alignment_audit"]
+    assert aa_fail is not None
+    assert aa_fail["passed"] is False
+    assert aa_fail["out_of_bounds_pages"] == []
+    assert aa_fail["max_overflow_pt"] == 0.0
+    assert len(aa_fail["sampled_ink_pages"]) >= 1
+    assert aa_fail["word_core_ink_hit_rate"] is not None
+    assert aa_fail["word_core_ink_hit_rate"] < 0.60
+
+
+
 
 

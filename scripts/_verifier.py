@@ -149,6 +149,8 @@ def _audit_pdf_alignment(
     baseline_modes: dict[int, str],
     *,
     is_split_2up: bool,
+    split_source_map: list[int] | None = None,
+    target_pages: set[int] | None = None,
 ) -> dict[str, Any]:
     """Perform full-document word bbox geometry audit + stratified <=16-page 96 DPI ink-hit sample."""
     checked_pages = 0
@@ -167,8 +169,24 @@ def _audit_pdf_alignment(
             words = []
 
         if is_split_2up:
-            is_newly_written = True
-            is_invisible_ocr = False
+            if split_source_map is not None and len(split_source_map) == out_doc.page_count:
+                src_pnum = split_source_map[idx]
+                if target_pages is not None and src_pnum not in target_pages:
+                    is_newly_written = False
+                    is_invisible_ocr = False
+                else:
+                    entry = entries.get(src_pnum)
+                    if entry is not None:
+                        mode = str(entry.get("routing_mode", "scanned_image"))
+                        has_lines = bool(entry.get("lines"))
+                    else:
+                        mode = baseline_modes.get(src_pnum, "scanned_image")
+                        has_lines = bool(words)
+                    is_newly_written = mode in ("scanned_image", "corrupt_prior_ocr", "legacy_vn")
+                    is_invisible_ocr = mode in ("scanned_image", "corrupt_prior_ocr") and has_lines
+            else:
+                is_newly_written = True
+                is_invisible_ocr = bool(words)
         else:
             entry = entries.get(pnum)
             if entry is not None:
@@ -258,6 +276,13 @@ def verify_outputs(
     src_doc, _enc = audit.open_pdf_with_password(baseline_pdf, password_env=password_env)
     try:
         page_count_before = src_doc.page_count
+        split_source_map: list[int] = []
+        for p_idx in range(page_count_before):
+            pnum = p_idx + 1
+            rect = src_doc[p_idx].rect
+            w, h = float(rect.width), float(rect.height)
+            is_spread = (w / h >= 1.25) if h > 0 else False
+            split_source_map.extend([pnum, pnum] if is_spread else [pnum])
         resolved_targets = (
             sorted(set(target_pages))
             if target_pages is not None
@@ -465,6 +490,8 @@ def verify_outputs(
                             entries,
                             baseline_modes,
                             is_split_2up=bool(expect_split_2up or geometry_mode == "split_2up"),
+                            split_source_map=split_source_map,
+                            target_pages=set(resolved_targets),
                         )
                         if not alignment_audit["passed"]:
                             if alignment_audit["out_of_bounds_pages"]:
