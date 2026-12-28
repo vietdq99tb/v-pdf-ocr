@@ -5,9 +5,24 @@
 #   "rapidocr-onnxruntime>=1.3",
 #   "vietocr>=0.3.11",
 #   "torch>=2.2",
+#   "torchvision>=0.17",
+#   "setuptools<81",
 #   "pillow>=10.0",
 #   "numpy>=1.26",
 # ]
+#
+# [tool.uv.sources]
+# torch = [
+#   { index = "pytorch-cu126", marker = "sys_platform == 'win32'" },
+# ]
+# torchvision = [
+#   { index = "pytorch-cu126", marker = "sys_platform == 'win32'" },
+# ]
+#
+# [[tool.uv.index]]
+# name = "pytorch-cu126"
+# url = "https://download.pytorch.org/whl/cu126"
+# explicit = true
 # ///
 """Isolated Python 3.12 Optical OCR Worker (RapidOCR DBNet + VietOCR).
 
@@ -29,6 +44,8 @@ import math
 import os
 import re
 import sys
+import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -47,6 +64,27 @@ R = TypeVar("R")
 
 _MATH_SYMBOL_RE = re.compile(r"[∑∫√∞≈≠≤≥±×÷∂∆∇∈∉⊂⊃∪∩∀∃αβγδεθλμπσφψω]")
 _MATH_EXPR_RE = re.compile(r"(?:[A-Za-z]\s*=\s*[-+0-9A-Za-z\(\)]|\b(?:sin|cos|tan|log|lim|dx|dy)\b|[\^_]\s*\{?[0-9A-Za-z])")
+_VIETOCR_SPECIAL_TOKEN_RE = re.compile(r"(?:<pad>|<sos>|<eos>)+")
+
+
+def _clamp_confidence(val: Any) -> float:
+    """Safely clamp confidence to [0.0, 1.0], mapping NaN/Inf/invalid values to 0.0."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(f):
+        return 0.0
+    return round(max(0.0, min(1.0, f)), 4)
+
+
+def _sanitize_vietocr_prediction(raw_text: Any, raw_prob: Any) -> tuple[str, float]:
+    """Strip VietOCR special token artifacts (<pad>/<sos>/<eos>), normalize NFC, and guard NaN probs."""
+    cleaned = _VIETOCR_SPECIAL_TOKEN_RE.sub("", str(raw_text))
+    text_nfc = vn.normalize_nfc(cleaned).strip()
+    if not text_nfc:
+        return "", 0.0
+    return text_nfc, _clamp_confidence(raw_prob)
 
 
 def _is_oom_error(exc: BaseException) -> bool:
@@ -559,6 +597,56 @@ def _angle_from_rectify_and_skew(rectify_ccw: int, skew_deg: float) -> float:
     return round(ang, 2)
 
 
+def _ensure_persistent_vietocr_weights(profile: str, config: dict[str, Any]) -> None:
+    """Download VietOCR weights directly over HTTPS into persistent %LOCALAPPDATA%\\v-pdf-ocr\\models\\."""
+    raw_w = config.get("weights")
+    if not isinstance(raw_w, str) or not raw_w.startswith(("http://", "https://")):
+        return
+
+    weight_name = "vgg_transformer.pth" if profile == "accurate" else "vgg_seq2seq.pth"
+    models_dir = cs.get_cache_root().parent / "models"
+    dest = models_dir / weight_name
+
+    if not (dest.is_file() and dest.stat().st_size > 1_000_000):
+        models_dir.mkdir(parents=True, exist_ok=True)
+        urls: list[str] = [f"https://vocr.vn/data/vietocr/{weight_name}"]
+        if raw_w not in urls:
+            urls.append(raw_w)
+
+        last_exc: Exception | None = None
+        for url in urls:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{weight_name}.", suffix=".tmp", dir=str(models_dir))
+            tmp_path = Path(tmp_name)
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                written = 0
+                with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_fh:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+                        written += len(chunk)
+                    out_fh.flush()
+                if written <= 1_000_000:
+                    raise RuntimeError(f"Downloaded weight file too small ({written} bytes) from {url}")
+                os.replace(str(tmp_path), str(dest))
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if last_exc is not None:
+            raise RuntimeError(
+                f"Không thể tải trọng số VietOCR ({weight_name}) vào {dest}: {last_exc}"
+            ) from last_exc
+
+    config["weights"] = str(dest)
+
+
 class _RealOpticalEngine:
     """Lazy-initialized RapidOCR (DBNet det+cls) + VietOCR (CUDA amp float16 / CPU) engine."""
 
@@ -566,6 +654,22 @@ class _RealOpticalEngine:
         import numpy as np  # type: ignore
         import torch  # type: ignore
         from PIL import Image  # type: ignore
+
+        # Compatibility shims for Pillow >= 10 and NumPy >= 2.0 required by vietocr / imgaug
+        resampling = getattr(Image, "Resampling", None)
+        if not hasattr(Image, "ANTIALIAS") and resampling is not None and hasattr(resampling, "LANCZOS"):
+            Image.ANTIALIAS = resampling.LANCZOS  # type: ignore[attr-defined]
+        if not hasattr(np, "bool") and hasattr(np, "bool_"):
+            np.bool = np.bool_  # type: ignore[attr-defined]
+        if not hasattr(np, "sctypes") and hasattr(np, "int32"):
+            np.sctypes = {  # type: ignore[attr-defined]
+                "int": [np.int8, np.int16, np.int32, np.int64],
+                "uint": [np.uint8, np.uint16, np.uint32, np.uint64],
+                "float": [np.float16, np.float32, np.float64],
+                "complex": [np.complex64, np.complex128],
+                "others": [bool, object, bytes, str, np.void],
+            }
+
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
         from vietocr.tool.config import Cfg  # type: ignore
         from vietocr.tool.predictor import Predictor  # type: ignore
@@ -588,23 +692,34 @@ class _RealOpticalEngine:
         else:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
+        if self.device == "cuda" and hasattr(torch, "zeros"):
+            try:
+                t = torch.zeros((2, 2), device="cuda", dtype=torch.float32)
+                _ = (t @ t).cpu()
+            except Exception:
+                self.device = "cpu"
+
         self.batch_size = max(1, int(batch_size))
         self.detector = RapidOCR(use_det=True, use_cls=True, use_rec=False)
 
         cfg_name = "vgg_transformer" if profile == "accurate" else "vgg_seq2seq"
         config = Cfg.load_config_from_name(cfg_name)
+        _ensure_persistent_vietocr_weights(profile, config)
         config["cnn"]["pretrained"] = False
         config["device"] = self.device
         config["predictor"]["beamsearch"] = False
         self.predictor = Predictor(config)
-        # Keep VietOCR model weights strictly in float32; use torch.amp.autocast("cuda", dtype=float16)
-        # at inference time instead of model.half() to prevent FloatTensor vs HalfTensor mismatch.
+        # Keep VietOCR model weights strictly in float32 and disable torch.amp.autocast(float16):
+        # upstream VietOCR Seq2Seq asserts exact `(output == hidden).all()` (seq2seq.py:93, fails
+        # under cuDNN fp16 GRU rounding) and LanguageTransformer uses LayerNorm(eps=1e-12)
+        # (transformer.py:114, underflows binary16 to 0.0 -> NaN -> <pad> tokens). CUDA float32
+        # micro-batching runs 24 lines in ~350 ms using <700 MB VRAM on GTX 1660 SUPER 6 GB.
         if hasattr(self.predictor, "model") and hasattr(self.predictor.model, "float"):
             try:
                 self.predictor.model.float()
             except Exception:
                 pass
-        self._use_fp16 = self.device == "cuda"
+        self._use_fp16 = False
 
     def _switch_to_cpu(self) -> None:
         if self.device != "cpu":
@@ -641,13 +756,13 @@ class _RealOpticalEngine:
             if hasattr(self.predictor, "predict_batch"):
                 texts, probs = self.predictor.predict_batch(pil_crops, return_prob=True)
                 return [
-                    (vn.normalize_nfc(str(t)).strip(), float(p))
+                    _sanitize_vietocr_prediction(t, p)
                     for t, p in zip(texts, probs)
                 ]
             out: list[tuple[str, float]] = []
             for crop in pil_crops:
                 t, p = self.predictor.predict(crop, return_prob=True)
-                out.append((vn.normalize_nfc(str(t)).strip(), float(p)))
+                out.append(_sanitize_vietocr_prediction(t, p))
             return out
 
     def _detect_boxes(self, img_np: Any) -> list[tuple[list[list[float]], int | None, float]]:
@@ -905,7 +1020,7 @@ class _RealOpticalEngine:
                         "quad_pt": quad_pt,
                         "angle_deg": angle_deg,
                         "text_nfc": text_nfc,
-                        "confidence": round(max(0.0, min(1.0, conf)), 4),
+                        "confidence": _clamp_confidence(conf),
                         "column_index": 0,
                     },
                 )
@@ -914,7 +1029,7 @@ class _RealOpticalEngine:
         ordered_lines.sort(key=lambda item: item[0])
         lines = [item[1] for item in ordered_lines]
         mean_conf = (
-            round(sum(l["confidence"] for l in lines) / len(lines), 4) if lines else 1.0
+            _clamp_confidence(sum(l["confidence"] for l in lines) / len(lines)) if lines else 1.0
         )
         flags = detect_complexity_flags(lines, mean_conf)
         return lines, mean_conf, flags
@@ -1007,7 +1122,7 @@ def process_pages(
                 "rotation_deg": rot,
                 "is_2up_spread": audit.detect_2up_candidate(page, lines),
                 "lines": lines,
-                "mean_confidence": round(max(0.0, min(1.0, mean_conf)), 4),
+                "mean_confidence": _clamp_confidence(mean_conf),
                 "complexity_flags": flags,
                 "vision_override": None,
                 "updated_at_utc": cs.utc_now_iso(),

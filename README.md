@@ -38,7 +38,7 @@ Every page is classified independently during read-only pre-flight `probe` so cl
 
 ### 5. Hardware Resilience & Small-Batch Workflow (`2–5` Files)
 - **Lightweight Coordinator + Isolated ML Worker**: `scripts/vpdf_ocr.py` runs directly on host Python (`pymupdf>=1.24`), while heavy optical OCR runs only when needed via `uv run --python 3.12 scripts/ocr_engine_worker.py` (`balanced` = `vgg_seq2seq`, `accurate` = `vgg_transformer`).
-- **GTX 1660 SUPER `fp16` Tuning, OOM Backoff & CPU Fallback**: Uses `torch.amp.autocast("cuda", dtype=torch.float16)` (`fp16`) micro-batching (disabling `bfloat16` and FlashAttention-2 for Turing `sm_75` compatibility), dynamically halves batch size on CUDA OOM (`24 -> 12 -> 6 -> 3 -> 1`), and falls back cleanly to **CPU** with zero dropped lines.
+- **GTX 1660 SUPER CUDA Tuning, OOM Backoff & CPU Fallback**: Runs `torch.inference_mode()` CUDA `float32` aspect-ratio micro-batching (`~350 ms` / 24 lines, `< 700 MB` VRAM on Turing `sm_75`, explicitly disabling `bfloat16`, FlashAttention-2, and `fp16` autocast inside `VietOCR` to prevent `Seq2Seq` GRU assertion failures and `1e-12` `LayerNorm` `fp16` `NaN` underflow), dynamically halves batch size on CUDA OOM (`24 -> 12 -> 6 -> 3 -> 1`), and falls back cleanly to **CPU** with zero dropped lines.
 - **Small Sequential Batching (`2–5` files)**: Processes `2–5` PDFs sequentially through full pre-flight audits and `VerificationReceipt == PASS` gates, emitting a per-file summary table (politely declining `> 5` bulk folders or background folder-watcher daemons).
 
 ---

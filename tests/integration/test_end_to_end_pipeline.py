@@ -612,7 +612,9 @@ def test_t035_real_optical_engine_rapidocr_parsing_fp16_autocast_and_rotated_sca
     """T035: Verify _RealOpticalEngine offline with stubbed RapidOCR + VietOCR + torch:
     - Parses raw 4-point RapidOCR polygon lists AND tuple outputs cleanly (no item[0] crash)
     - Keeps VietOCR weights in float32 (NEVER calls .half()), executes under torch.inference_mode()
-      + torch.amp.autocast('cuda', dtype=float16)
+      WITHOUT amp.autocast('cuda', dtype=float16) (preventing upstream VietOCR Seq2Seq GRU assert
+      and Transformer LayerNorm eps=1e-12 fp16 NaN/<pad> corruption)
+    - Sanitizes <pad>/<sos>/<eos> tokens and NaN/Inf probabilities (never clamping NaN to 1.0)
     - Rectifies 90°, 180°, and 270° rotated scans via text_cls + orientation check so VietOCR always
       receives upright horizontal crops and Searchable PDF embeds valid NFC text.
     """
@@ -687,8 +689,8 @@ def test_t035_real_optical_engine_rapidocr_parsing_fp16_autocast_and_rotated_sca
             assert not state["model_half_called"], "VietOCR weights must remain float32 (no .half()!)"
             assert state["in_inference_mode"], "VietOCR must run under torch.inference_mode()"
             if self.device == "cuda":
-                assert state["autocast_args"] == ("cuda", "float16"), (
-                    f"Expected torch.amp.autocast('cuda', dtype=float16), got {state['autocast_args']}"
+                assert state["autocast_args"] is None, (
+                    f"Expected VietOCR CUDA inference in float32 without fp16 autocast, got {state['autocast_args']}"
                 )
             texts: list[str] = []
             probs: list[float] = []
@@ -789,6 +791,12 @@ def test_t035_real_optical_engine_rapidocr_parsing_fp16_autocast_and_rotated_sca
     assert engine.device == "cuda"
     assert state["model_half_called"] is False
     assert state["model_float_called"] is True
+
+    # Verify NaN/Inf confidence & VietOCR special token sanitization
+    assert worker._sanitize_vietocr_prediction("<pad><pad><pad>", float("nan")) == ("", 0.0)
+    assert worker._sanitize_vietocr_prediction("<pad>Độc lập<eos>", 0.9275) == ("Độc lập", 0.9275)
+    assert worker._clamp_confidence(float("nan")) == 0.0
+    assert worker._clamp_confidence(float("inf")) == 0.0
 
     expected_angles = {0: 0.0, 90: -90.0, 180: 180.0, 270: 90.0}
     for scan_cw in (0, 90, 180, 270):
