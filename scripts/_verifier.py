@@ -188,15 +188,19 @@ def _audit_pdf_alignment(
                 is_newly_written = True
                 is_invisible_ocr = bool(words)
         else:
-            entry = entries.get(pnum)
-            if entry is not None:
-                mode = str(entry.get("routing_mode", "scanned_image"))
-                has_lines = bool(entry.get("lines"))
+            if target_pages is not None and pnum not in target_pages:
+                is_newly_written = False
+                is_invisible_ocr = False
             else:
-                mode = baseline_modes.get(pnum, "scanned_image")
-                has_lines = bool(words)
-            is_newly_written = mode in ("scanned_image", "corrupt_prior_ocr", "legacy_vn")
-            is_invisible_ocr = mode in ("scanned_image", "corrupt_prior_ocr") and has_lines
+                entry = entries.get(pnum)
+                if entry is not None:
+                    mode = str(entry.get("routing_mode", "scanned_image"))
+                    has_lines = bool(entry.get("lines"))
+                else:
+                    mode = baseline_modes.get(pnum, "scanned_image")
+                    has_lines = bool(words)
+                is_newly_written = mode in ("scanned_image", "corrupt_prior_ocr", "legacy_vn")
+                is_invisible_ocr = mode in ("scanned_image", "corrupt_prior_ocr") and has_lines
 
         page_bad = False
         for w in words:

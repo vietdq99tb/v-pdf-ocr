@@ -1950,6 +1950,124 @@ def test_t032_split_2up_alignment_audit_ink_hit_and_passthrough(
     assert aa_fail["word_core_ink_hit_rate"] < 0.60
 
 
+def test_t033_non_split_target_pages_subset_ignores_untouched_pages(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T033 (FR-010): In non-split mode with target_pages subset (e.g., --pages 1),
+    _audit_pdf_alignment MUST guard untouched non-target pages so they are not defaulted
+    to scanned_image (neither flagged for > 6.0 pt overflow nor sampled in sampled_ink_pages).
+    """
+    import _pdf_layer_writer as writer
+    import _verifier as verifier
+    from conftest import _write_unicode_lines
+
+    page_w, page_h = 595.0, 842.0
+    p1_specs = [
+        (60.0, 100.0, "CHƯƠNG 1: TRANG QUÉT CẦN OCR", 14.0),
+        (60.0, 130.0, "Đoạn văn tiếng Việt chứa dấu ắ ặ ể ỗ ự đ.", 12.0),
+        (60.0, 160.0, "Dòng mực in thứ hai để bảo đảm mật độ mực trên 96 DPI.", 12.0),
+        (60.0, 190.0, "Dòng mực in thứ ba trên trang mục tiêu số một.", 12.0),
+    ]
+
+    vec_doc = pymupdf.open()
+    vp = vec_doc.new_page(width=page_w, height=page_h)
+    vp.draw_rect(vp.rect, color=None, fill=(1.0, 1.0, 1.0))
+    _write_unicode_lines(vp, p1_specs)
+    p1_png = vp.get_pixmap(dpi=120, alpha=False).tobytes("png")
+    measured_lines: list[dict[str, object]] = []
+    for blk in vp.get_text("dict").get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+            if not txt:
+                continue
+            bx0, by0, bx1, by1 = (float(v) for v in ln["bbox"])
+            measured_lines.append(
+                {
+                    "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": txt,
+                    "confidence": 0.97,
+                    "column_index": 0,
+                }
+            )
+    vec_doc.close()
+    assert len(measured_lines) >= 4
+
+    src_pdf = tmp_path / "subset_pages_src.pdf"
+    out_pdf = tmp_path / "subset_pages_out.pdf"
+    doc = pymupdf.open()
+    # Page 1: scanned image page (target)
+    p1 = doc.new_page(width=page_w, height=page_h)
+    p1.insert_image(p1.rect, stream=p1_png)
+    # Page 2: untouched clean_unicode page with a word overflowing > 6.0 pt beyond page.rect
+    # AND a word sitting over white margin (so without the guard it triggers both OOB and ink sampling).
+    p2 = doc.new_page(width=page_w, height=page_h)
+    _write_unicode_lines(
+        p2,
+        [
+            (520.0, 140.0, "TừTrànBiênTrangKhôngMụcTiêuHơn6pt", 18.0),
+            (60.0, 700.0, "ChữTrênLềTrắngKhôngThuộcTrangĐích", 12.0),
+        ],
+        render_mode=0,
+    )
+    p2_words = p2.get_text("words", clip=pymupdf.INFINITE_RECT())
+    assert any(float(w[2]) > p2.rect.x1 + 6.0 for w in p2_words)
+    doc.save(str(src_pdf), garbage=4, deflate=True)
+    doc.close()
+
+    sha16 = cs.sha256_file(src_pdf)[:16]
+    cdir = cs.get_doc_cache_dir(sha16, "balanced", create=True)
+    entry_p1 = {
+        "schema_version": "1.0",
+        "doc_sha256_16": sha16,
+        "profile": "balanced",
+        "page_num": 1,
+        "routing_mode": "scanned_image",
+        "legacy_encoding": None,
+        "width_pt": page_w,
+        "height_pt": page_h,
+        "rotation_deg": 0,
+        "is_2up_spread": False,
+        "lines": measured_lines,
+        "mean_confidence": 0.97,
+        "complexity_flags": [],
+        "vision_override": None,
+        "updated_at_utc": cs.utc_now_iso(),
+    }
+    # Populate cache ONLY for page 1, matching a real `run --pages 1`
+    cs.save_page_cache_entry(cdir, entry_p1)
+
+    writer.write_searchable_pdf(
+        src_pdf,
+        out_pdf,
+        {1: entry_p1},
+        target_pages=[1],
+    )
+
+    rec = verifier.verify_outputs(
+        source_pdf=src_pdf,
+        output_pdf=out_pdf,
+        profile="balanced",
+        target_pages=[1],
+        cache_dir=cdir,
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec, "VerificationReceipt")
+    assert rec["status"] == "PASS", f"Unexpected FAIL: {rec['errors']}"
+    assert rec["exit_code"] == 0
+    aa = rec["alignment_audit"]
+    assert aa is not None
+    assert aa["passed"] is True
+    assert aa["out_of_bounds_pages"] == []
+    assert aa["sampled_ink_pages"] == [1]
+    assert aa["word_core_ink_hit_rate"] is not None
+    assert aa["word_core_ink_hit_rate"] >= 0.60
+
+
+
 
 
 
