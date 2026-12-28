@@ -1,0 +1,1112 @@
+"""End-to-end offline integration tests for V-PDF OCR pipeline (T012, extended in T018, T022, T026, T032)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+import pymupdf
+import pytest
+
+import _cache_store as cs
+import ocr_engine_worker as worker
+from conftest import (
+    REPO_ROOT,
+    make_scanned_pdf,
+    validate_against_schema,
+)
+
+
+def _run_vpdf_cli(
+    args: list[str],
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("VPDF_OCR_MOCK_BACKEND", "1")
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "vpdf_ocr.py"), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+
+
+def test_us1_one_shot_short_scanned_pdf_and_bookmark_handshake(
+    bracketed_workspace: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """Short scanned Vietnamese PDF (<= 30 pages) completes in 1 shot, passes receipt, cleans %TEMP%,
+    writes zero clutter into PDF dir, and is directly readable by v-pdf-bookmark text health audit.
+    """
+    src_pdf = make_scanned_pdf(
+        bracketed_workspace / "Tài liệu [Mẫu] Ngắn.pdf",
+        page_texts=[
+            [f"CHƯƠNG {i}: NỘI DUNG TIẾNG VIỆT", f"Đoạn văn trang {i} với dấu ắ ặ ể ỗ ự đ."]
+            for i in range(1, 7)
+        ],
+        dpi=72,
+    )
+    before_sha = cs.sha256_file(src_pdf)
+    before_files = {p.name for p in bracketed_workspace.iterdir()}
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    res = _run_vpdf_cli(["run", "--pdf", str(src_pdf), "--format", "pdf"], env_extra=env)
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+
+    receipt = json.loads(res.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "PASS"
+    assert receipt["exit_code"] == 0
+    assert receipt["source_untouched"] is True
+    assert receipt["page_count_before"] == 6
+    assert receipt["page_count_after"] == 6
+    assert receipt["nfc_clean"] is True
+    assert receipt["searchable_text_valid"] is True
+    assert receipt["zero_silent_drops"] is True
+    assert receipt["temp_cleaned"] is True
+    assert receipt["newly_ocred_pages"] == 6
+    assert receipt["cached_pages_reused"] == 0
+
+    out_pdf = bracketed_workspace / "Tài liệu [Mẫu] Ngắn_ocr.pdf"
+    assert out_pdf.is_file()
+    assert cs.sha256_file(src_pdf) == before_sha
+
+    # Zero temporary files left in the user's PDF folder
+    after_files = {p.name for p in bracketed_workspace.iterdir()}
+    assert after_files == before_files | {out_pdf.name}
+
+    # Verify searchable Unicode NFC text and zero \xa0 on every page
+    with pymupdf.open(str(out_pdf)) as doc:
+        assert doc.page_count == 6
+        for idx in range(6):
+            txt = doc[idx].get_text("text")
+            assert txt.strip()
+            assert "\u00a0" not in txt
+            assert unicodedata.is_normalized("NFC", txt)
+
+    # Downstream v-pdf-bookmark handshake if installed on workstation
+    bookmark_cli = Path.home() / ".gemini" / "config" / "skills" / "v-pdf-bookmark" / "scripts" / "vpdf_bookmark.py"
+    if bookmark_cli.is_file():
+        bm_probe_out = isolated_vpdf_env["temp_dir"] / "bm_probe.json"
+        bm_probe = subprocess.run(
+            [sys.executable, str(bookmark_cli), "probe", "--pdf", str(out_pdf), "--out", str(bm_probe_out)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            check=False,
+        )
+        assert bm_probe.returncode == 0, bm_probe.stderr
+        bm_data = json.loads(bm_probe_out.read_text(encoding="utf-8"))
+        cls = bm_data["text_health"]["classification"]
+        assert cls not in ("scanned_image_only", "hybrid_fake_ocr")
+
+
+def test_us1_long_book_heavy_gate_chunking_and_zero_reocr_resume(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """36-page scanned textbook triggers Exit 7 without --confirm-heavy, runs in chunks with stderr
+    progress events, and resumes from persistent cache with 0 re-scanned pages after partial completion.
+    """
+    book_pdf = make_scanned_pdf(
+        tmp_path / "giaotrinh_36p.pdf",
+        page_texts=[[f"CHƯƠNG {i}: BÀI HỌC SỐ {i}", f"Văn bản tiếng Việt trang {i}."] for i in range(1, 37)],
+        dpi=72,
+    )
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # 1. Without --confirm-heavy -> MUST exit 7
+    blocked = _run_vpdf_cli(["run", "--pdf", str(book_pdf), "--format", "pdf"], env_extra=env)
+    assert blocked.returncode == 7
+    err_env = json.loads(blocked.stdout)
+    validate_against_schema(err_env, "CliErrorEnvelope")
+    assert err_env["error_code"] == "HEAVY_OR_SETUP_CONSENT_REQUIRED"
+
+    # 2. Simulate partial run completing pages 1-20 first (like an interrupted run)
+    part1 = _run_vpdf_cli(
+        [
+            "run",
+            "--pdf",
+            str(book_pdf),
+            "--pages",
+            "1-20",
+            "--format",
+            "pdf",
+            "--chunk-size",
+            "10",
+            "--out-pdf",
+            str(tmp_path / "partial_20.pdf"),
+        ],
+        env_extra=env,
+    )
+    assert part1.returncode == 0, part1.stderr
+    r1 = json.loads(part1.stdout)
+    assert r1["newly_ocred_pages"] == 20
+    assert r1["cached_pages_reused"] == 0
+
+    # 3. Resume full 1-36 run: only 16 uncached OCR pages remain -> reuses all 20 cached pages!
+    part2 = _run_vpdf_cli(
+        [
+            "run",
+            "--pdf",
+            str(book_pdf),
+            "--format",
+            "pdf",
+            "--chunk-size",
+            "8",
+            "--confirm-heavy",
+        ],
+        env_extra=env,
+    )
+    assert part2.returncode == 0, part2.stderr
+    r2 = json.loads(part2.stdout)
+    validate_against_schema(r2, "VerificationReceipt")
+    assert r2["status"] == "PASS"
+    assert r2["cached_pages_reused"] == 20
+    assert r2["newly_ocred_pages"] == 16
+    assert r2["page_count_after"] == 36
+
+    # Check chunk_progress JSON events emitted on stderr
+    progress_events = [
+        json.loads(line)
+        for line in part2.stderr.splitlines()
+        if line.strip().startswith("{")
+    ]
+    assert any(ev.get("event") == "chunk_progress" for ev in progress_events)
+
+
+def test_us1_worker_cuda_oom_batch_halving_and_cpu_fallback() -> None:
+    """Verify FR-022 dynamic OOM batch-halving (24 -> 12 -> 6 -> 1 -> CPU) drops zero items."""
+    items = [f"line_{i}" for i in range(30)]
+    seen_calls: list[tuple[int, str]] = []
+
+    def flaky_batch_fn(batch: list[str], device: str) -> list[str]:
+        seen_calls.append((len(batch), device))
+        if device == "cuda":
+            raise RuntimeError("CUDA out of memory. Tried to allocate 512.00 MiB")
+        return [f"OK:{x}" for x in batch]
+
+    results, final_device = worker.run_with_oom_backoff(
+        items,
+        flaky_batch_fn,
+        initial_batch_size=24,
+        initial_device="cuda",
+    )
+    assert final_device == "cpu"
+    assert results == [f"OK:line_{i}" for i in range(30)]
+    cuda_batch_sizes = [bs for bs, dev in seen_calls if dev == "cuda"]
+    assert cuda_batch_sizes[:4] == [24, 12, 6, 3] or 24 in cuda_batch_sizes and 1 in cuda_batch_sizes
+
+
+def test_us2_cached_cross_format_export_and_cache_incomplete_exit_2(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """Verify SC-003: export --format md/txt reuses per-page cache with newly_ocred_pages == 0,
+    2-up spreads preserve Left->Right order & strip running chrome, and uncached export exits 2.
+    """
+    from conftest import make_2up_spread_pdf
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    spread_pdf = make_2up_spread_pdf(tmp_path / "sach_2up.pdf", num_spreads=4, as_scanned=True)
+
+    # 1. Calling export BEFORE caching scanned pages MUST fail with Exit 2 (CACHE_INCOMPLETE)
+    no_cache = _run_vpdf_cli(["export", "--pdf", str(spread_pdf), "--format", "md"], env_extra=env)
+    assert no_cache.returncode == 2
+    err_data = json.loads(no_cache.stdout)
+    validate_against_schema(err_data, "CliErrorEnvelope")
+    assert err_data["error_code"] == "CACHE_INCOMPLETE"
+    assert err_data["details"]["missing_pages"] == [1, 2, 3, 4]
+
+    # 2. Run OCR once to produce Searchable PDF
+    run_pdf = _run_vpdf_cli(["run", "--pdf", str(spread_pdf), "--format", "pdf"], env_extra=env)
+    assert run_pdf.returncode == 0, run_pdf.stderr
+    r_pdf = json.loads(run_pdf.stdout)
+    assert r_pdf["newly_ocred_pages"] == 4
+    assert r_pdf["page_count_after"] == 4  # Unsplit 2-up frames preserved by default
+
+    # 3. Export Markdown strictly from cache -> newly_ocred_pages == 0!
+    exp_md = _run_vpdf_cli(["export", "--pdf", str(spread_pdf), "--format", "md"], env_extra=env)
+    assert exp_md.returncode == 0, exp_md.stderr
+    r_md = json.loads(exp_md.stdout)
+    validate_against_schema(r_md, "VerificationReceipt")
+    assert r_md["status"] == "PASS"
+    assert r_md["newly_ocred_pages"] == 0
+    assert r_md["cached_pages_reused"] == 4
+    assert r_md["outputs"][0]["geometry_mode"] == "reading_order"
+
+    md_path = tmp_path / "sach_2up.md"
+    assert md_path.is_file()
+    md_content = md_path.read_text(encoding="utf-8")
+    assert unicodedata.is_normalized("NFC", md_content)
+    assert "GIÁO TRÌNH PHÂN TÍCH DỮ LIỆU VIỆT NAM" not in md_content
+    assert md_content.index("CHƯƠNG 1: NỘI DUNG CỘT TRÁI") < md_content.index("MỤC 1.2: NỘI DUNG CỘT PHẢI")
+
+    # 4. Export plain text strictly from cache
+    exp_txt = _run_vpdf_cli(["export", "--pdf", str(spread_pdf), "--format", "txt"], env_extra=env)
+    assert exp_txt.returncode == 0, exp_txt.stderr
+    r_txt = json.loads(exp_txt.stdout)
+    validate_against_schema(r_txt, "VerificationReceipt")
+    assert r_txt["newly_ocred_pages"] == 0
+    assert (tmp_path / "sach_2up.txt").is_file()
+
+
+def test_us2_run_format_both_and_all_blank_document(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    blank_pdf = make_scanned_pdf(
+        tmp_path / "all_blank.pdf",
+        page_texts=[[], []],
+        blank_pages={1, 2},
+        dpi=72,
+    )
+    res_blank = _run_vpdf_cli(["run", "--pdf", str(blank_pdf), "--format", "both"], env_extra=env)
+    assert res_blank.returncode == 0, res_blank.stderr
+    receipt = json.loads(res_blank.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "PASS"
+    assert len(receipt["outputs"]) == 2
+    assert {o["format"] for o in receipt["outputs"]} == {"pdf", "md"}
+    md_out = tmp_path / "all_blank.md"
+    assert md_out.stat().st_size >= 1
+
+
+def test_us3_hybrid_12_page_routing_and_ocr_reduction(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """Verify US3 & SC-006: 12-page hybrid PDF (3 clean + 3 legacy TCVN3/VNI + 3 scanned + 3 corrupt OCR)
+    invokes optical OCR on ONLY 6/12 pages (50% >= 45% reduction), preserves raster stamps on corrupt pages,
+    and produces clean single-layer Unicode NFC across all 12 pages in both PDF and Markdown.
+    """
+    from conftest import make_hybrid_12_pdf
+
+    hybrid_pdf = make_hybrid_12_pdf(tmp_path / "hybrid_book_12p.pdf")
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    res = _run_vpdf_cli(["run", "--pdf", str(hybrid_pdf), "--format", "both"], env_extra=env)
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    receipt = json.loads(res.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "PASS"
+    assert receipt["page_count_before"] == 12
+    assert receipt["page_count_after"] == 12
+    # Strictly only 6 pages (3 scanned + 3 corrupt_prior_ocr) sent to optical OCR -> 50% reduction!
+    assert receipt["newly_ocred_pages"] == 6
+    assert receipt["routing_counts"]["clean_unicode"] == 3
+    assert receipt["routing_counts"]["legacy_vn"] == 3
+    assert receipt["routing_counts"]["scanned_image"] == 3
+    assert receipt["routing_counts"]["corrupt_prior_ocr"] == 3
+
+    out_pdf = tmp_path / "hybrid_book_12p_ocr.pdf"
+    out_md = tmp_path / "hybrid_book_12p.md"
+    assert out_pdf.is_file() and out_md.is_file()
+
+    with pymupdf.open(str(out_pdf)) as doc:
+        assert doc.page_count == 12
+        # Pages 1-3: clean_unicode untouched
+        assert "TRANG UNICODE SẠCH 1" in doc[0].get_text("text")
+        # Pages 4-5: TCVN3 transcoded to NFC
+        assert "Báo cáo tổng hợp" in doc[3].get_text("text")
+        # Page 6: VNI-Windows transcoded to NFC
+        assert "Báo cáo đánh giá tổng hợp tiếng Việt" in doc[5].get_text("text")
+        # Pages 10-12: corrupt prior OCR stripped with fill=False -> red stamp preserved & clean NFC text
+        for p_idx in (9, 10, 11):
+            txt = doc[p_idx].get_text("text")
+            assert "\ufffd" not in txt
+            assert "a'b1c" not in txt
+            assert unicodedata.is_normalized("NFC", txt)
+            pix = doc[p_idx].get_pixmap(dpi=72, alpha=False)
+            r, g, b = pix.pixel(460, 100)
+            assert r > 180 and g < 80
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert unicodedata.is_normalized("NFC", md_text)
+    assert "TRANG UNICODE SẠCH 1" in md_text
+    assert "Báo cáo tổng hợp" in md_text
+    assert "Báo cáo đánh giá tổng hợp tiếng Việt" in md_text
+    assert "\ufffd" not in md_text
+
+
+def test_us4_complexity_flagging_render_flagged_and_apply_vision_patch(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """Verify FR-019 opt-in Vision rescue end-to-end:
+    - Offline complexity flagging (low_confidence, math_formula, dense_table)
+    - render-flagged defaults to %TEMP%\\<sha8>\\vision_staging and rejects outside paths (Exit 2)
+    - apply-vision-patch validates doc_sha256_16, derives plain_text_nfc fallback when null (U1),
+      supports --re-export both (= md + txt, I1), persists vision_override, and cleans %TEMP% on PASS.
+    """
+    src_pdf = make_scanned_pdf(
+        tmp_path / "toan_va_bang.pdf",
+        page_texts=[
+            ["Trang 1 giới thiệu"],
+            ["Trang 2 công thức tích phân"],
+            ["Trang 3 bảng số liệu phức tạp"],
+            ["Trang 4 kết luận"],
+        ],
+        dpi=72,
+    )
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+        "VPDF_MOCK_FLAG_PAGES": "2:low_confidence,math_formula;3:dense_table",
+    }
+
+    # 1. Default offline run flags pages 2 and 3 without any external transmission
+    run_res = _run_vpdf_cli(["run", "--pdf", str(src_pdf), "--format", "both"], env_extra=env)
+    assert run_res.returncode == 0, run_res.stderr
+    rec = json.loads(run_res.stdout)
+    validate_against_schema(rec, "VerificationReceipt")
+    flagged_by_page = {f["page_num"]: f["reasons"] for f in rec["flagged_pages"]}
+    assert 2 in flagged_by_page and "low_confidence" in flagged_by_page[2] and "math_formula" in flagged_by_page[2]
+    assert 3 in flagged_by_page and "dense_table" in flagged_by_page[3]
+    assert 1 not in flagged_by_page and 4 not in flagged_by_page
+
+    # 2. render-flagged rejects --out-dir outside VPDF_TEMP_DIR with Exit 2 (I2)
+    bad_dir = tmp_path / "forbidden_in_pdf_folder"
+    rf_bad = _run_vpdf_cli(
+        ["render-flagged", "--pdf", str(src_pdf), "--pages", "2,3", "--out-dir", str(bad_dir)],
+        env_extra=env,
+    )
+    assert rf_bad.returncode == 2
+    validate_against_schema(json.loads(rf_bad.stdout), "CliErrorEnvelope")
+    assert not bad_dir.exists()
+
+    # 3. render-flagged with omitted --out-dir defaults to %TEMP%\<sha8>\vision_staging
+    rf_ok = _run_vpdf_cli(
+        ["render-flagged", "--pdf", str(src_pdf), "--pages", "2,3", "--dpi", "180"],
+        env_extra=env,
+    )
+    assert rf_ok.returncode == 0, rf_ok.stderr
+    rf_data = json.loads(rf_ok.stdout)
+    stage_dir = Path(rf_data["out_dir"])
+    assert stage_dir.name == "vision_staging"
+    assert str(isolated_vpdf_env["temp_dir"]) in str(stage_dir)
+    assert (stage_dir / "page_0002.png").is_file()
+    assert (stage_dir / "page_0003.png").is_file()
+
+    # 4. apply-vision-patch rejects cross-document hash mismatch with Exit 2
+    sha16 = cs.sha256_file(src_pdf)[:16]
+    bad_patch = stage_dir / "wrong_patch.json"
+    cs.atomic_write_json(
+        bad_patch,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": "0000000000000000",
+            "profile": "balanced",
+            "patches": [{"page_num": 2, "markdown_nfc": "Test"}],
+        },
+    )
+    vp_bad = _run_vpdf_cli(
+        ["apply-vision-patch", "--pdf", str(src_pdf), "--patch", str(bad_patch)],
+        env_extra=env,
+    )
+    assert vp_bad.returncode == 2
+    assert json.loads(vp_bad.stdout)["error_code"] == "PATCH_HASH_MISMATCH"
+
+    # 5. Valid VisionPatchDocument with null plain_text_nfc on page 2 (U1) & --re-export both (md + txt, I1)
+    patch_file = stage_dir / "vision_patch.json"
+    patch_payload = {
+        "schema_version": "1.0",
+        "doc_sha256_16": sha16,
+        "profile": "balanced",
+        "patches": [
+            {
+                "page_num": 2,
+                "markdown_nfc": "## Công thức Tích phân chuẩn\n\n$$\\int_0^{\\infty} e^{-x} dx = 1$$\n\n**Kết luận**: Hội tụ tuyệt đối.",
+                "plain_text_nfc": None,
+                "notes": "Vision rescue for math formula",
+            },
+            {
+                "page_num": 3,
+                "markdown_nfc": "## Bảng Số liệu Tổng hợp\n\n| Mẫu | Độ chính xác |\n| --- | --- |\n| Tiếng Việt | 99.5% |",
+                "plain_text_nfc": "Bảng Số liệu Tổng hợp\nMẫu | Độ chính xác\nTiếng Việt | 99.5%",
+                "notes": "Vision rescue for dense table",
+            },
+        ],
+    }
+    validate_against_schema(patch_payload, "VisionPatchDocument")
+    cs.atomic_write_json(patch_file, patch_payload)
+
+    vp_ok = _run_vpdf_cli(
+        [
+            "apply-vision-patch",
+            "--pdf",
+            str(src_pdf),
+            "--patch",
+            str(patch_file),
+            "--re-export",
+            "both",
+        ],
+        env_extra=env,
+    )
+    assert vp_ok.returncode == 0, f"stderr={vp_ok.stderr}\nstdout={vp_ok.stdout}"
+    vp_rec = json.loads(vp_ok.stdout)
+    validate_against_schema(vp_rec, "VerificationReceipt")
+    assert vp_rec["status"] == "PASS"
+    assert vp_rec["temp_cleaned"] is True
+    assert {o["format"] for o in vp_rec["outputs"]} == {"md", "txt"}
+    assert not stage_dir.exists()  # Vision staging cleaned on PASS!
+
+    # Verify PageCacheEntry persisted vision_override conforms to schema & derived plain_text_nfc
+    cdir = isolated_vpdf_env["cache_dir"] / f"{sha16}_balanced"
+    p2_entry = cs.load_page_cache_entry(cdir, 2)
+    assert p2_entry is not None
+    validate_against_schema(p2_entry, "PageCacheEntry")
+    assert p2_entry["vision_override"] is not None
+    assert "Công thức Tích phân chuẩn" in p2_entry["vision_override"]["plain_text_nfc"]
+    assert "**" not in p2_entry["vision_override"]["plain_text_nfc"]
+
+    md_final = (tmp_path / "toan_va_bang.md").read_text(encoding="utf-8")
+    txt_final = (tmp_path / "toan_va_bang.txt").read_text(encoding="utf-8")
+    assert "| Tiếng Việt | 99.5% |" in md_final
+    assert "Công thức Tích phân chuẩn" in md_final
+    assert "Hội tụ tuyệt đối." in txt_final
+    assert "**Kết luận**" not in txt_final
+    assert "Tiếng Việt | 99.5%" in txt_final
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell installer test")
+def test_installer_ps1_help_whatif_and_literalpath_bracketed_deploy(
+    tmp_path: Path,
+) -> None:
+    """Verify scripts/install.ps1 handles -Help, -WhatIf, and -LiteralPath deployment
+    from this bracketed [Skill] workspace into a bracketed Vietnamese target directory (T032).
+    """
+    install_script = REPO_ROOT / "scripts" / "install.ps1"
+    assert install_script.is_file(), "scripts/install.ps1 not found"
+
+    ps_exe = "powershell.exe"
+    target_dir = tmp_path / "Thư mục đích [Skill] v-pdf-ocr"
+
+    # 1. -Help exits 0 without touching target_dir
+    r_help = subprocess.run(
+        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_script), "-Help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert r_help.returncode == 0, r_help.stderr
+    assert "install.ps1" in r_help.stdout.lower() or "targetdir" in r_help.stdout.lower()
+    assert not target_dir.exists()
+
+    # 2. -WhatIf exits 0 without creating target files
+    r_whatif = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(install_script),
+            "-TargetDir",
+            str(target_dir),
+            "-WhatIf",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert r_whatif.returncode == 0, r_whatif.stderr
+    assert not (target_dir / "SKILL.md").exists()
+
+    # 3. Real install from bracketed workspace into bracketed Vietnamese target
+    r_inst = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(install_script),
+            "-TargetDir",
+            str(target_dir),
+            "-Clean",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert r_inst.returncode == 0, f"stderr={r_inst.stderr}\nstdout={r_inst.stdout}"
+    payload = json.loads(r_inst.stdout.strip().splitlines()[-1])
+    assert payload["status"] == "OK"
+    assert payload["files_copied"] == 14
+
+    for rel in (
+        "SKILL.md",
+        "agents/openai.yaml",
+        "scripts/vpdf_ocr.py",
+        "scripts/ocr_engine_worker.py",
+        "scripts/_vn_text.py",
+        "scripts/_cache_store.py",
+        "scripts/_pdf_audit.py",
+        "scripts/_pdf_layer_writer.py",
+        "scripts/_markdown_exporter.py",
+        "scripts/_verifier.py",
+        "scripts/install.ps1",
+        "references/schemas.json",
+        "references/cli-and-exit-codes.md",
+        "references/pdf-ocr-edge-cases.md",
+    ):
+        assert (target_dir / rel).is_file(), f"Missing installed file: {rel}"
+
+    # Zero bytecode clutter copied
+    assert not list(target_dir.rglob("__pycache__"))
+    assert not list(target_dir.rglob("*.pyc"))
+
+    # Deployed coordinator CLI runs --help cleanly
+    r_cli = subprocess.run(
+        [sys.executable, str(target_dir / "scripts" / "vpdf_ocr.py"), "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        check=False,
+    )
+    assert r_cli.returncode == 0, r_cli.stderr
+
+
+def test_t035_real_optical_engine_rapidocr_parsing_fp16_autocast_and_rotated_scans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T035: Verify _RealOpticalEngine offline with stubbed RapidOCR + VietOCR + torch:
+    - Parses raw 4-point RapidOCR polygon lists AND tuple outputs cleanly (no item[0] crash)
+    - Keeps VietOCR weights in float32 (NEVER calls .half()), executes under torch.inference_mode()
+      + torch.amp.autocast('cuda', dtype=float16)
+    - Rectifies 90°, 180°, and 270° rotated scans via text_cls + orientation check so VietOCR always
+      receives upright horizontal crops and Searchable PDF embeds valid NFC text.
+    """
+    import contextlib
+    import types
+    import _pdf_layer_writer as writer
+
+    # Pure-Python fake Image tracking pixel dimensions & scan CW orientation through .rotate()/.crop()
+    class _FakeImage:
+        def __init__(self, width: int, height: int, orientation_cw: int = 0) -> None:
+            self.width = int(width)
+            self.height = int(height)
+            self.orientation_cw = int(orientation_cw) % 360
+
+        def crop(self, box: tuple[int, int, int, int]) -> "_FakeImage":
+            x0, y0, x1, y1 = box
+            return _FakeImage(max(1, x1 - x0), max(1, y1 - y0), self.orientation_cw)
+
+        def rotate(self, angle_ccw: float, expand: bool = True, fillcolor: Any = None) -> "_FakeImage":
+            ang = int(round(angle_ccw)) % 360
+            new_orient = (self.orientation_cw - ang) % 360
+            if expand and ang in (90, 270):
+                return _FakeImage(self.height, self.width, new_orient)
+            return _FakeImage(self.width, self.height, new_orient)
+
+    current_scan_cw = {"deg": 0}
+    state: dict[str, Any] = {
+        "in_inference_mode": False,
+        "autocast_args": None,
+        "model_half_called": False,
+        "model_float_called": False,
+        "predict_events": [],
+        "detect_kwargs_seen": [],
+    }
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil_image.frombytes = lambda _mode, size, _samples: _FakeImage(  # type: ignore[attr-defined]
+        size[0], size[1], current_scan_cw["deg"]
+    )
+    fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.array = lambda img: img  # type: ignore[attr-defined]
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.dtype = "float32"
+            self.device = "cuda"
+
+        def half(self) -> "_FakeModel":
+            state["model_half_called"] = True
+            self.dtype = "float16"
+            return self
+
+        def float(self) -> "_FakeModel":
+            state["model_float_called"] = True
+            self.dtype = "float32"
+            return self
+
+        def to(self, dev: str) -> "_FakeModel":
+            self.device = dev
+            return self
+
+    class _FakePredictor:
+        def __init__(self, config: dict[str, Any]) -> None:
+            self.config = config
+            self.device = config["device"]
+            self.model = _FakeModel()
+
+        def predict_batch(self, crops: list[_FakeImage], return_prob: bool = True) -> tuple[list[str], list[float]]:
+            assert not state["model_half_called"], "VietOCR weights must remain float32 (no .half()!)"
+            assert state["in_inference_mode"], "VietOCR must run under torch.inference_mode()"
+            if self.device == "cuda":
+                assert state["autocast_args"] == ("cuda", "float16"), (
+                    f"Expected torch.amp.autocast('cuda', dtype=float16), got {state['autocast_args']}"
+                )
+            texts: list[str] = []
+            probs: list[float] = []
+            for idx, c in enumerate(crops):
+                state["predict_events"].append(
+                    {"w": c.width, "h": c.height, "orientation_cw": c.orientation_cw, "device": self.device}
+                )
+                assert c.orientation_cw == 0, f"Crop passed to VietOCR was not upright: orient={c.orientation_cw}"
+                assert c.width > c.height, f"Crop passed to VietOCR was not horizontal: {c.width}x{c.height}"
+                texts.append(f"CHƯƠNG {idx + 1}: TIẾNG VIỆT ắ ặ ể ỗ ự đ")
+                probs.append(0.96)
+            return texts, probs
+
+    class _FakeRapidOCR:
+        def __init__(self, **kwargs: Any) -> None:
+            self.init_kwargs = kwargs
+
+        def __call__(self, img: _FakeImage, **kwargs: Any) -> tuple[list[Any], float]:
+            state["detect_kwargs_seen"].append(kwargs)
+            w, h, orient = img.width, img.height, img.orientation_cw
+            if orient in (90, 270):
+                # Sideways scan: return raw 4-point vertical polygons (no wrapper tuple!)
+                boxes = [
+                    [[w * 0.72, h * 0.12], [w * 0.78, h * 0.12], [w * 0.78, h * 0.68], [w * 0.72, h * 0.68]],
+                    [[w * 0.56, h * 0.12], [w * 0.62, h * 0.12], [w * 0.62, h * 0.68], [w * 0.56, h * 0.68]],
+                ]
+            else:
+                # Horizontal scan (0° or 180°): mix raw 4-point polygon and tuple format
+                boxes = [
+                    [[w * 0.12, h * 0.12], [w * 0.72, h * 0.12], [w * 0.72, h * 0.16], [w * 0.12, h * 0.16]],
+                    (
+                        [[w * 0.12, h * 0.20], [w * 0.70, h * 0.20], [w * 0.70, h * 0.24], [w * 0.12, h * 0.24]],
+                        ("0" if orient == 0 else "180", 0.99),
+                    ),
+                ]
+            return boxes, 0.01
+
+        def text_cls(self, crops: list[_FakeImage]) -> tuple[list[_FakeImage], list[list[Any]], float]:
+            cls_res = [["180" if c.orientation_cw == 180 else "0", 0.99] for c in crops]
+            return crops, cls_res, 0.005
+
+    @contextlib.contextmanager
+    def _fake_inference_mode():
+        prev = state["in_inference_mode"]
+        state["in_inference_mode"] = True
+        try:
+            yield
+        finally:
+            state["in_inference_mode"] = prev
+
+    @contextlib.contextmanager
+    def _fake_autocast(device_type: str, dtype: Any = None):
+        prev = state["autocast_args"]
+        state["autocast_args"] = (device_type, dtype)
+        try:
+            yield
+        finally:
+            state["autocast_args"] = prev
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float16 = "float16"  # type: ignore[attr-defined]
+    fake_torch.inference_mode = _fake_inference_mode  # type: ignore[attr-defined]
+    fake_torch.amp = types.SimpleNamespace(autocast=_fake_autocast)  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+    )
+    fake_torch.backends = types.SimpleNamespace(  # type: ignore[attr-defined]
+        cuda=types.SimpleNamespace(enable_flash_sdp=lambda _flag: None)
+    )
+
+    fake_rapid = types.ModuleType("rapidocr_onnxruntime")
+    fake_rapid.RapidOCR = _FakeRapidOCR  # type: ignore[attr-defined]
+
+    fake_vietocr = types.ModuleType("vietocr")
+    fake_vietocr_tool = types.ModuleType("vietocr.tool")
+    fake_vietocr_cfg = types.ModuleType("vietocr.tool.config")
+    fake_vietocr_cfg.Cfg = types.SimpleNamespace(  # type: ignore[attr-defined]
+        load_config_from_name=lambda name: {"name": name, "cnn": {}, "predictor": {}}
+    )
+    fake_vietocr_pred = types.ModuleType("vietocr.tool.predictor")
+    fake_vietocr_pred.Predictor = _FakePredictor  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("PIL", fake_pil),
+        ("PIL.Image", fake_pil_image),
+        ("numpy", fake_np),
+        ("torch", fake_torch),
+        ("rapidocr_onnxruntime", fake_rapid),
+        ("vietocr", fake_vietocr),
+        ("vietocr.tool", fake_vietocr_tool),
+        ("vietocr.tool.config", fake_vietocr_cfg),
+        ("vietocr.tool.predictor", fake_vietocr_pred),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    engine = worker._RealOpticalEngine(profile="balanced", device_pref="cuda", batch_size=8)
+    assert engine.device == "cuda"
+    assert state["model_half_called"] is False
+    assert state["model_float_called"] is True
+
+    expected_angles = {0: 0.0, 90: -90.0, 180: 180.0, 270: 90.0}
+    for scan_cw in (0, 90, 180, 270):
+        current_scan_cw["deg"] = scan_cw
+        pdf_path = make_scanned_pdf(
+            tmp_path / f"rotated_{scan_cw}.pdf",
+            page_texts=[[f"Trang xoay {scan_cw} độ"]],
+            dpi=72,
+        )
+        src_sha = cs.sha256_file(pdf_path)
+        with pymupdf.open(str(pdf_path)) as doc:
+            lines, mean_conf, flags = engine.ocr_page(doc[0], profile="balanced")
+            assert len(lines) == 2
+            assert mean_conf >= 0.95
+            assert flags == []
+            for ln in lines:
+                assert ln["angle_deg"] == expected_angles[scan_cw]
+                assert unicodedata.is_normalized("NFC", ln["text_nfc"])
+
+        # Validate PageCacheEntry schema & Searchable PDF embedding for every scan orientation
+        entry = {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": lines,
+            "mean_confidence": mean_conf,
+            "complexity_flags": flags,
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+        validate_against_schema(entry, "PageCacheEntry")
+
+        out_pdf = tmp_path / f"rotated_{scan_cw}_ocr.pdf"
+        writer.write_searchable_pdf(pdf_path, out_pdf, {1: entry})
+        with pymupdf.open(str(out_pdf)) as out_doc:
+            extracted = out_doc[0].get_text("text")
+            assert "\u00a0" not in extracted
+            assert unicodedata.is_normalized("NFC", extracted)
+            assert "TIẾNG VIỆT" in extracted
+            assert "ắ ặ ể ỗ ự đ" in extracted
+
+    # Confirm RapidOCR was called with use_cls=False during box detection so dt_boxes are preserved
+    assert any(kw.get("use_det") is True and kw.get("use_cls") is False for kw in state["detect_kwargs_seen"])
+
+
+def test_t037_worker_warmup_only_and_installer_warmup_models(tmp_path: Path) -> None:
+    """T037: Verify ocr_engine_worker.py --warmup-only --profile <balanced|accurate> and install.ps1 -WarmupModels."""
+    worker_script = REPO_ROOT / "scripts" / "ocr_engine_worker.py"
+    install_script = REPO_ROOT / "scripts" / "install.ps1"
+
+    # Verify install.ps1 invokes --warmup-only --profile $Profile rather than --help
+    ps_source = install_script.read_text(encoding="utf-8")
+    assert "--warmup-only --profile $Profile" in ps_source
+    assert "$WorkerPath --help" not in ps_source
+
+    env_mock = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "VPDF_OCR_MOCK_BACKEND": "1",
+        "VPDF_PYTHON_EXE": sys.executable,
+    }
+
+    # 1. Direct worker --warmup-only for both profiles
+    for prof, expected_model in (("balanced", "vgg_seq2seq"), ("accurate", "vgg_transformer")):
+        r_w = subprocess.run(
+            [sys.executable, str(worker_script), "--warmup-only", "--profile", prof],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env_mock,
+            check=False,
+        )
+        assert r_w.returncode == 0, r_w.stderr
+        data = json.loads(r_w.stdout)
+        assert data["status"] == "OK"
+        assert data["mode"] == "warmup_only"
+        assert data["profile"] == prof
+        assert data["model_name"] == expected_model
+        assert data["models_ready"] is True
+
+    # 2. Installer -WarmupModels -Profile accurate end-to-end offline (Windows PowerShell only)
+    if sys.platform == "win32":
+        target_dir = tmp_path / "Install [Warmup] v-pdf-ocr"
+        r_inst = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(install_script),
+                "-TargetDir",
+                str(target_dir),
+                "-Clean",
+                "-WarmupModels",
+                "-Profile",
+                "accurate",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env_mock,
+            check=False,
+        )
+        assert r_inst.returncode == 0, f"stderr={r_inst.stderr}\nstdout={r_inst.stdout}"
+        payload = json.loads(r_inst.stdout.strip().splitlines()[-1])
+        assert payload["status"] == "OK"
+        assert payload["files_copied"] == 14
+        assert payload["warmup_status"] == "ready:accurate"
+        assert (target_dir / "agents" / "openai.yaml").is_file()
+        assert not list(target_dir.rglob("__pycache__"))
+
+
+def test_t043_direct_export_on_clean_unicode_reports_zero_cached_pages_reused(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """T043: Direct export on an uncached clean_unicode PDF MUST report cached_pages_reused == 0
+    (and 2 on a subsequent export once pages are cached).
+    """
+    from conftest import make_clean_unicode_pdf
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    clean_pdf = make_clean_unicode_pdf(tmp_path / "clean_direct_export.pdf")
+
+    # First direct export (empty cache) -> cached_pages_reused MUST be 0!
+    r1 = _run_vpdf_cli(["export", "--pdf", str(clean_pdf), "--format", "md"], env_extra=env)
+    assert r1.returncode == 0, f"stderr={r1.stderr}\nstdout={r1.stdout}"
+    rec1 = json.loads(r1.stdout)
+    validate_against_schema(rec1, "VerificationReceipt")
+    assert rec1["status"] == "PASS"
+    assert rec1["cached_pages_reused"] == 0
+    assert rec1["newly_ocred_pages"] == 0
+    assert (tmp_path / "clean_direct_export.md").is_file()
+
+    # Second export (now 2 pages exist in cache) -> cached_pages_reused MUST be 2!
+    r2 = _run_vpdf_cli(["export", "--pdf", str(clean_pdf), "--format", "txt"], env_extra=env)
+    assert r2.returncode == 0, f"stderr={r2.stderr}\nstdout={r2.stdout}"
+    rec2 = json.loads(r2.stdout)
+    validate_against_schema(rec2, "VerificationReceipt")
+    assert rec2["status"] == "PASS"
+    assert rec2["cached_pages_reused"] == 2
+    assert rec2["newly_ocred_pages"] == 0
+    assert (tmp_path / "clean_direct_export.txt").is_file()
+
+
+def test_t044_real_optical_engine_skewed_lines_overlap_visible_tilted_quads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T044 (FR-005): End-to-end verification of CCW-positive _angle_from_rectify_and_skew,
+    wide skewed quad canonicalization in ocr_engine_worker, and Searchable PDF word overlap
+    against ~5° CW and ~5° CCW tilted quads.
+    """
+    import contextlib
+    import math
+    import types
+    import _pdf_layer_writer as writer
+
+    # 1. Direct unit checks on _angle_from_rectify_and_skew across all 4 quadrants (ang = base - skew_deg)
+    assert worker._angle_from_rectify_and_skew(0, 5.0) == -5.0
+    assert worker._angle_from_rectify_and_skew(0, -5.0) == 5.0
+    assert worker._angle_from_rectify_and_skew(90, 5.0) == -95.0
+    assert worker._angle_from_rectify_and_skew(180, 5.0) == 175.0
+    assert worker._angle_from_rectify_and_skew(270, 5.0) == 85.0
+
+    # 2. Drive _RealOpticalEngine.ocr_page with ~5° CW (skew=+5.0 -> angle_deg=-5.0) and
+    #    ~5° CCW (skew=-5.0 -> angle_deg=+5.0) tilted polygons where L * sin(5°) > H!
+    class _StubImg:
+        def __init__(self, width: int, height: int) -> None:
+            self.width = int(width)
+            self.height = int(height)
+
+        def crop(self, box: tuple[int, int, int, int]) -> "_StubImg":
+            return _StubImg(max(1, box[2] - box[0]), max(1, box[3] - box[1]))
+
+        def rotate(self, _angle: float, expand: bool = True, fillcolor: Any = None) -> "_StubImg":
+            return _StubImg(self.width, self.height)
+
+    active_quads_px: list[list[list[float]]] = []
+    expected_text = "Nội dung nghiêng tiếng Việt chuẩn"
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil_image.frombytes = lambda _m, sz, _s: _StubImg(sz[0], sz[1])  # type: ignore[attr-defined]
+    fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.array = lambda img: img  # type: ignore[attr-defined]
+
+    class _StubModel:
+        def float(self) -> "_StubModel":
+            return self
+
+        def to(self, _dev: str) -> "_StubModel":
+            return self
+
+    class _StubPredictor:
+        def __init__(self, cfg: dict[str, Any]) -> None:
+            self.config = cfg
+            self.device = cfg["device"]
+            self.model = _StubModel()
+
+        def predict_batch(self, crops: list[_StubImg], return_prob: bool = True) -> tuple[list[str], list[float]]:
+            return ([expected_text] * len(crops), [0.97] * len(crops))
+
+    class _StubRapid:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __call__(self, _img: _StubImg, **_kw: Any) -> tuple[list[Any], float]:
+            return (list(active_quads_px), 0.01)
+
+        def text_cls(self, crops: list[_StubImg]) -> tuple[list[_StubImg], list[list[Any]], float]:
+            return (crops, [["0", 0.99] for _ in crops], 0.005)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float16 = "float16"  # type: ignore[attr-defined]
+    fake_torch.inference_mode = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_torch.amp = types.SimpleNamespace(autocast=lambda *_a, **_kw: contextlib.nullcontext())  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)  # type: ignore[attr-defined]
+    fake_torch.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(enable_flash_sdp=lambda _f: None))  # type: ignore[attr-defined]
+
+    fake_rapid = types.ModuleType("rapidocr_onnxruntime")
+    fake_rapid.RapidOCR = _StubRapid  # type: ignore[attr-defined]
+
+    fake_vietocr = types.ModuleType("vietocr")
+    fake_vietocr_tool = types.ModuleType("vietocr.tool")
+    fake_vietocr_cfg = types.ModuleType("vietocr.tool.config")
+    fake_vietocr_cfg.Cfg = types.SimpleNamespace(  # type: ignore[attr-defined]
+        load_config_from_name=lambda name: {"name": name, "cnn": {}, "predictor": {}}
+    )
+    fake_vietocr_pred = types.ModuleType("vietocr.tool.predictor")
+    fake_vietocr_pred.Predictor = _StubPredictor  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("PIL", fake_pil),
+        ("PIL.Image", fake_pil_image),
+        ("numpy", fake_np),
+        ("torch", fake_torch),
+        ("rapidocr_onnxruntime", fake_rapid),
+        ("vietocr", fake_vietocr),
+        ("vietocr.tool", fake_vietocr_tool),
+        ("vietocr.tool.config", fake_vietocr_cfg),
+        ("vietocr.tool.predictor", fake_vietocr_pred),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    engine = worker._RealOpticalEngine(profile="balanced", device_pref="cpu", batch_size=8)
+    px_per_pt = 200.0 / 72.0
+
+    for expected_angle_deg in (-5.0, 5.0):
+        rad = math.radians(expected_angle_deg)
+        ux, uy = math.cos(rad), -math.sin(rad)
+        vx, vy = math.sin(rad), math.cos(rad)
+        cx, cy, length_pt, height_pt = 300.0, 300.0, 300.0, 16.0
+        quad_pt = [
+            [cx - 0.5 * length_pt * ux - 0.5 * height_pt * vx, cy - 0.5 * length_pt * uy - 0.5 * height_pt * vy],
+            [cx + 0.5 * length_pt * ux - 0.5 * height_pt * vx, cy + 0.5 * length_pt * uy - 0.5 * height_pt * vy],
+            [cx + 0.5 * length_pt * ux + 0.5 * height_pt * vx, cy + 0.5 * length_pt * uy + 0.5 * height_pt * vy],
+            [cx - 0.5 * length_pt * ux + 0.5 * height_pt * vx, cy - 0.5 * length_pt * uy + 0.5 * height_pt * vy],
+        ]
+        # Pass scrambled vertex order in pixel space to verify _canonicalize_upright_quad handles L*sin(5°) > H
+        quad_px = [[p[0] * px_per_pt, p[1] * px_per_pt] for p in (quad_pt[2], quad_pt[0], quad_pt[3], quad_pt[1])]
+        active_quads_px[:] = [quad_px]
+
+        pdf_path = make_scanned_pdf(
+            tmp_path / f"skew_e2e_{'ccw' if expected_angle_deg > 0 else 'cw'}.pdf",
+            page_texts=[["Trang nghiêng 5 độ"]],
+            dpi=72,
+        )
+        src_sha = cs.sha256_file(pdf_path)
+        with pymupdf.open(str(pdf_path)) as doc:
+            lines, mean_conf, flags = engine.ocr_page(doc[0], profile="balanced")
+
+        assert len(lines) == 1
+        assert abs(lines[0]["angle_deg"] - expected_angle_deg) <= 0.15, (
+            f"Expected angle_deg={expected_angle_deg}, got {lines[0]['angle_deg']}"
+        )
+
+        entry = {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": lines,
+            "mean_confidence": mean_conf,
+            "complexity_flags": flags,
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+        validate_against_schema(entry, "PageCacheEntry")
+
+        out_pdf = tmp_path / f"skew_e2e_{'ccw' if expected_angle_deg > 0 else 'cw'}_ocr.pdf"
+        writer.write_searchable_pdf(pdf_path, out_pdf, {1: entry})
+        with pymupdf.open(str(out_pdf)) as out_doc:
+            words = sorted(out_doc[0].get_text("words"), key=lambda w: w[0])
+            assert [w[4] for w in words] == expected_text.split()
+            for wx0, wy0, wx1, wy1, token, *_ in words:
+                assert "\u00a0" not in token
+                assert unicodedata.is_normalized("NFC", token)
+                wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
+                perp = abs((wcx - cx) * vx + (wcy - cy) * vy)
+                assert perp <= 3.0, f"E2E skewed word {token!r} drifted {perp:.2f}pt off tilted quad"

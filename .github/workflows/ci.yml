@@ -1,0 +1,187 @@
+name: CI — V-PDF OCR Regression & 14-File Skill Packaging
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-core-tests:
+    name: Linux Python ${{ matrix.python-version }} (Core Suite + Hygiene)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Ensure Vietnamese-capable DejaVuSans font is available
+        run: |
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          fi
+          test -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pymupdf>=1.24" "pytest>=8.0" "jsonschema>=4.20"
+
+      - name: Verify UTF-8 no-BOM, LF endings, zero import fitz, and clean tree
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          text_suffixes = {".py", ".md", ".json", ".ps1", ".yml", ".yaml", ".toml"}
+          text_names = {".gitignore", ".gitattributes", "LICENSE"}
+          forbidden_dirs = {"__pycache__", ".pytest_cache", ".venv", ".agents", ".specify", "specs", "graphify-out", "qa_sessions"}
+          errors = []
+
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts:
+                  continue
+              if p.name in forbidden_dirs:
+                  errors.append(f"FORBIDDEN_DIR:{p}")
+              if p.is_file() and (p.suffix in text_suffixes or p.name in text_names):
+                  raw = p.read_bytes()
+                  if raw.startswith(b"\xef\xbb\xbf"):
+                      errors.append(f"UTF8_BOM:{p}")
+                  if b"\r" in raw:
+                      errors.append(f"CRLF:{p}")
+                  txt = raw.decode("utf-8")
+                  if p.suffix == ".py" and re.search(r"^\s*(?:import\s+fitz\b|from\s+fitz\b)", txt, re.M):
+                      errors.append(f"DEPRECATED_FITZ:{p}")
+
+          if errors:
+              print("HYGIENE_FAIL:", errors)
+              sys.exit(1)
+          print("HYGIENE_OK")
+          PY
+
+      - name: Run cross-platform pytest suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B -m pytest -o "cache_dir=/tmp/vpdf-pytest-cache" tests/ -v
+
+  windows-full-suite-and-skill-package:
+    name: Windows Python 3.12 (Full Suite + 14-File .skill Package Smoke)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pymupdf>=1.24" "pytest>=8.0" "jsonschema>=4.20"
+
+      - name: Run full synthetic pytest suite including install.ps1 integration
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m pytest -o "cache_dir=$env:RUNNER_TEMP\vpdf-pytest-cache" tests/ -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package deterministic 14-file v-pdf-ocr.skill, verify SHA-256, unpack, and smoke-test CLI
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = Join-Path $env:RUNNER_TEMP "vpdf_skill_dist"
+          $pkgPath = Join-Path $distDir "v-pdf-ocr.skill"
+          $shaPath = Join-Path $distDir "v-pdf-ocr.skill.sha256"
+          $zipPath = Join-Path $env:RUNNER_TEMP "v-pdf-ocr.zip"
+          $unpackDir = Join-Path $env:RUNNER_TEMP "unpacked_skill"
+
+          $py = @'
+          import hashlib, os, pathlib, re, zipfile
+
+          root = pathlib.Path(".").resolve()
+          dist_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vpdf_skill_dist"
+          dist_dir.mkdir(parents=True, exist_ok=True)
+          out_path = dist_dir / "v-pdf-ocr.skill"
+          sha_path = dist_dir / "v-pdf-ocr.skill.sha256"
+
+          runtime_files = [
+              "SKILL.md",
+              "agents/openai.yaml",
+              "scripts/vpdf_ocr.py",
+              "scripts/ocr_engine_worker.py",
+              "scripts/_vn_text.py",
+              "scripts/_pdf_audit.py",
+              "scripts/_cache_store.py",
+              "scripts/_pdf_layer_writer.py",
+              "scripts/_markdown_exporter.py",
+              "scripts/_verifier.py",
+              "scripts/install.ps1",
+              "references/schemas.json",
+              "references/cli-and-exit-codes.md",
+              "references/pdf-ocr-edge-cases.md",
+          ]
+
+          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for rel in runtime_files:
+                  src = root / rel
+                  assert src.is_file(), f"Missing runtime file: {rel}"
+                  raw = src.read_bytes()
+                  assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {rel}"
+                  normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                  zi = zipfile.ZipInfo(filename=f"v-pdf-ocr/{rel}", date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zi.external_attr = 0o644 << 16
+                  zf.writestr(zi, normalized)
+
+          digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+          sha_line = f"{digest}  v-pdf-ocr.skill\n"
+          sha_path.write_bytes(sha_line.encode("utf-8"))
+          assert re.fullmatch(r"[0-9a-f]{64}  v-pdf-ocr\.skill\n", sha_line)
+
+          with zipfile.ZipFile(out_path, "r") as zf:
+              bad = zf.testzip()
+              assert bad is None, f"Corrupt zip member: {bad}"
+              names = zf.namelist()
+              assert len(names) == 14, f"Expected 14 entries, got {len(names)}"
+              assert names == [f"v-pdf-ocr/{rel}" for rel in runtime_files]
+          print("SKILL_PACKAGE_OK:", out_path, "entries=14", "sha256=", digest)
+          '@
+          $py | python -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $expectedHash = ((Get-Content -LiteralPath $shaPath -Encoding UTF8).Trim() -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -LiteralPath $pkgPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 mismatch: expected=$expectedHash actual=$actualHash"
+          }
+
+          Copy-Item -LiteralPath $pkgPath -Destination $zipPath -Force
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $unpackDir -Force
+          $cli = Join-Path $unpackDir "v-pdf-ocr\scripts\vpdf_ocr.py"
+          python -B $cli --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Windows 14-file .skill SHA-256, unpack & CLI smoke verification PASSED."

@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://v-pdf-ocr.local/specs/001-v-pdf-ocr-skill/contracts/json-schemas.json",
+  "title": "V-PDF OCR Canonical JSON Contracts",
+  "$defs": {
+    "Profile": {
+      "type": "string",
+      "enum": ["balanced", "accurate"]
+    },
+    "RoutingMode": {
+      "type": "string",
+      "enum": ["clean_unicode", "legacy_vn", "scanned_image", "corrupt_prior_ocr", "blank"]
+    },
+    "LegacyEncoding": {
+      "type": ["string", "null"],
+      "enum": ["TCVN3", "VNI-Windows", null]
+    },
+    "ComplexityFlag": {
+      "type": "string",
+      "enum": ["low_confidence", "dense_table", "math_formula"]
+    },
+    "EncryptionAudit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_encrypted", "needs_password", "password_supplied", "can_modify"],
+      "properties": {
+        "is_encrypted": { "type": "boolean" },
+        "needs_password": { "type": "boolean" },
+        "password_supplied": { "type": "boolean" },
+        "can_modify": { "type": "boolean" }
+      }
+    },
+    "SignatureAudit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "has_signature",
+        "catalog_perms_sig",
+        "acroform_sig_count",
+        "widget_sig_pages",
+        "byterange_sig_detected"
+      ],
+      "properties": {
+        "has_signature": { "type": "boolean" },
+        "catalog_perms_sig": { "type": "boolean" },
+        "acroform_sig_count": { "type": "integer", "minimum": 0 },
+        "widget_sig_pages": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "byterange_sig_detected": { "type": "boolean" }
+      }
+    },
+    "PageRoutingSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clean_unicode",
+        "legacy_vn",
+        "scanned_image",
+        "corrupt_prior_ocr",
+        "blank",
+        "ocr_pages_total"
+      ],
+      "properties": {
+        "clean_unicode": { "type": "integer", "minimum": 0 },
+        "legacy_vn": { "type": "integer", "minimum": 0 },
+        "scanned_image": { "type": "integer", "minimum": 0 },
+        "corrupt_prior_ocr": { "type": "integer", "minimum": 0 },
+        "blank": { "type": "integer", "minimum": 0 },
+        "ocr_pages_total": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PageProbeItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "page_num",
+        "routing_mode",
+        "legacy_encoding",
+        "width_pt",
+        "height_pt",
+        "rotation_deg",
+        "is_2up_candidate",
+        "cached"
+      ],
+      "properties": {
+        "page_num": { "type": "integer", "minimum": 1 },
+        "routing_mode": { "$ref": "#/$defs/RoutingMode" },
+        "legacy_encoding": { "$ref": "#/$defs/LegacyEncoding" },
+        "width_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "height_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "rotation_deg": { "type": "integer", "enum": [0, 90, 180, 270] },
+        "is_2up_candidate": { "type": "boolean" },
+        "cached": { "type": "boolean" }
+      }
+    },
+    "ProbeReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "source_path",
+        "sha256",
+        "sha256_8",
+        "sha256_16",
+        "file_size_bytes",
+        "page_count",
+        "target_pages",
+        "profile",
+        "encryption_audit",
+        "signature_audit",
+        "routing_summary",
+        "pages",
+        "spread_2up_detected",
+        "spread_2up_pages",
+        "cache_status",
+        "runtime_readiness",
+        "one_shot_eligible",
+        "consent_gate_reasons",
+        "estimates"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "source_path": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sha256_8": { "type": "string", "pattern": "^[0-9a-f]{8}$" },
+        "sha256_16": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "file_size_bytes": { "type": "integer", "minimum": 1 },
+        "page_count": { "type": "integer", "minimum": 1 },
+        "target_pages": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "profile": { "$ref": "#/$defs/Profile" },
+        "encryption_audit": { "$ref": "#/$defs/EncryptionAudit" },
+        "signature_audit": { "$ref": "#/$defs/SignatureAudit" },
+        "routing_summary": { "$ref": "#/$defs/PageRoutingSummary" },
+        "pages": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PageProbeItem" }
+        },
+        "spread_2up_detected": { "type": "boolean" },
+        "spread_2up_pages": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "cache_status": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cache_dir", "cached_pages", "uncached_ocr_pages", "uncached_non_ocr_pages"],
+          "properties": {
+            "cache_dir": { "type": "string" },
+            "cached_pages": { "type": "integer", "minimum": 0 },
+            "uncached_ocr_pages": { "type": "integer", "minimum": 0 },
+            "uncached_non_ocr_pages": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "runtime_readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "uv_available",
+            "worker_env_ready",
+            "models_ready",
+            "cuda_available",
+            "gpu_name",
+            "vram_gb"
+          ],
+          "properties": {
+            "uv_available": { "type": "boolean" },
+            "worker_env_ready": { "type": "boolean" },
+            "models_ready": { "type": "boolean" },
+            "cuda_available": { "type": "boolean" },
+            "gpu_name": { "type": ["string", "null"] },
+            "vram_gb": { "type": ["number", "null"] }
+          }
+        },
+        "one_shot_eligible": { "type": "boolean" },
+        "consent_gate_reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "estimates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["device", "seconds_per_ocr_page", "estimated_total_seconds"],
+          "properties": {
+            "device": { "type": "string", "enum": ["cuda_fp16", "cpu"] },
+            "seconds_per_ocr_page": { "type": "number", "minimum": 0 },
+            "estimated_total_seconds": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "OcrTextLine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bbox_pt", "quad_pt", "angle_deg", "text_nfc", "confidence", "column_index"],
+      "properties": {
+        "bbox_pt": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number" }
+        },
+        "quad_pt": {
+          "type": ["array", "null"],
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          }
+        },
+        "angle_deg": { "type": "number", "minimum": -180, "maximum": 180 },
+        "text_nfc": { "type": "string", "minLength": 1 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "column_index": { "type": "integer", "enum": [0, 1, 2] }
+      }
+    },
+    "VisionOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["markdown_nfc", "plain_text_nfc", "applied_at_utc", "notes"],
+      "properties": {
+        "markdown_nfc": { "type": "string", "minLength": 1 },
+        "plain_text_nfc": { "type": "string", "minLength": 1 },
+        "applied_at_utc": { "type": "string", "format": "date-time" },
+        "notes": { "type": ["string", "null"] }
+      }
+    },
+    "PageCacheEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "doc_sha256_16",
+        "profile",
+        "page_num",
+        "routing_mode",
+        "legacy_encoding",
+        "width_pt",
+        "height_pt",
+        "rotation_deg",
+        "is_2up_spread",
+        "lines",
+        "mean_confidence",
+        "complexity_flags",
+        "vision_override",
+        "updated_at_utc"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "doc_sha256_16": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "profile": { "$ref": "#/$defs/Profile" },
+        "page_num": { "type": "integer", "minimum": 1 },
+        "routing_mode": { "$ref": "#/$defs/RoutingMode" },
+        "legacy_encoding": { "$ref": "#/$defs/LegacyEncoding" },
+        "width_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "height_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "rotation_deg": { "type": "integer", "enum": [0, 90, 180, 270] },
+        "is_2up_spread": { "type": "boolean" },
+        "lines": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OcrTextLine" }
+        },
+        "mean_confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "complexity_flags": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ComplexityFlag" }
+        },
+        "vision_override": {
+          "oneOf": [{ "$ref": "#/$defs/VisionOverride" }, { "type": "null" }]
+        },
+        "updated_at_utc": { "type": "string", "format": "date-time" }
+      }
+    },
+    "VisionPatchDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "doc_sha256_16", "profile", "patches"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "doc_sha256_16": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "profile": { "$ref": "#/$defs/Profile" },
+        "patches": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["page_num", "markdown_nfc"],
+            "properties": {
+              "page_num": { "type": "integer", "minimum": 1 },
+              "markdown_nfc": { "type": "string", "minLength": 1 },
+              "plain_text_nfc": { "type": ["string", "null"] },
+              "notes": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "VerifiedOutputItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "output_path",
+        "bytes_written",
+        "pages_covered",
+        "geometry_mode",
+        "readable_verified",
+        "nfc_clean"
+      ],
+      "properties": {
+        "format": { "type": "string", "enum": ["pdf", "md", "txt"] },
+        "output_path": { "type": "string", "minLength": 1 },
+        "bytes_written": { "type": "integer", "minimum": 1 },
+        "pages_covered": { "type": "integer", "minimum": 1 },
+        "geometry_mode": {
+          "type": "string",
+          "enum": ["preserve", "deskew", "split_2up", "reading_order"]
+        },
+        "readable_verified": { "type": "boolean" },
+        "nfc_clean": { "type": "boolean" }
+      }
+    },
+    "FlaggedPageSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["page_num", "mean_confidence", "reasons"],
+      "properties": {
+        "page_num": { "type": "integer", "minimum": 1 },
+        "mean_confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "reasons": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ComplexityFlag" }
+        }
+      }
+    },
+    "VerificationReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "status",
+        "exit_code",
+        "source_path",
+        "source_sha256",
+        "source_untouched",
+        "backup_path",
+        "outputs",
+        "page_count_before",
+        "page_count_after",
+        "routing_counts",
+        "cached_pages_reused",
+        "newly_ocred_pages",
+        "nfc_clean",
+        "searchable_text_valid",
+        "zero_silent_drops",
+        "flagged_pages",
+        "temp_cleaned",
+        "errors"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "status": { "type": "string", "enum": ["PASS", "FAIL"] },
+        "exit_code": { "type": "integer", "enum": [0, 6] },
+        "source_path": { "type": "string", "minLength": 1 },
+        "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "source_untouched": { "type": "boolean" },
+        "backup_path": { "type": ["string", "null"] },
+        "outputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/VerifiedOutputItem" }
+        },
+        "page_count_before": { "type": "integer", "minimum": 1 },
+        "page_count_after": { "type": "integer", "minimum": 1 },
+        "routing_counts": { "$ref": "#/$defs/PageRoutingSummary" },
+        "cached_pages_reused": { "type": "integer", "minimum": 0 },
+        "newly_ocred_pages": { "type": "integer", "minimum": 0 },
+        "nfc_clean": { "type": "boolean" },
+        "searchable_text_valid": { "type": "boolean" },
+        "zero_silent_drops": { "type": "boolean" },
+        "flagged_pages": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FlaggedPageSummary" }
+        },
+        "temp_cleaned": { "type": "boolean" },
+        "errors": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "CliErrorEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "error_code", "exit_code", "message", "details"],
+      "properties": {
+        "status": { "const": "ERROR" },
+        "error_code": { "type": "string", "minLength": 1 },
+        "exit_code": { "type": "integer", "enum": [2, 3, 4, 5, 7] },
+        "message": { "type": "string", "minLength": 1 },
+        "details": { "type": "object" }
+      }
+    }
+  }
+}

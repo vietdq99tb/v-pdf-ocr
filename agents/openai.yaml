@@ -1,0 +1,6 @@
+interface:
+  display_name: "V-PDF OCR"
+  short_description: "Convert Vietnamese and bilingual scanned books and hybrid PDFs into verified, non-destructive Searchable PDFs and clean reading-order Markdown/Text offline."
+  default_prompt: "Use $v-pdf-ocr to inspect this PDF first and run verified, non-destructive Vietnamese/bilingual offline OCR without altering the original file."
+policy:
+  allow_implicit_invocation: true

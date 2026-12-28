@@ -1,0 +1,178 @@
+# V-PDF OCR (`v-pdf-ocr`)
+
+[![CI](https://github.com/vietdq99tb/v-pdf-ocr/actions/workflows/ci.yml/badge.svg)](https://github.com/vietdq99tb/v-pdf-ocr/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vietdq99tb/v-pdf-ocr)](https://github.com/vietdq99tb/v-pdf-ocr/releases/latest)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
+> **Language / Ngôn ngữ:** **English** | [Tiếng Việt (README.vi.md)](./README.vi.md)
+
+**V-PDF OCR** is a standalone Agent Skill and deterministic Python CLI suite that converts **Vietnamese and bilingual (Vietnamese–English)** scanned books (`100–500+` pages), photocopied `2-up` spreads, and hybrid or legacy-encoded (`TCVN3`/`VNI-Windows`) PDFs into **verified, non-destructive Searchable PDFs (`<stem>_ocr.pdf`, default)** and/or **clean reading-order Markdown/Text (`<stem>.md` / `<stem>.txt`)** — executing **100% locally and offline by default** under the `V-PDF` family safety gates.
+
+---
+
+## Key Capabilities
+
+### 1. 5-State Per-Page Hybrid Routing
+Every page is classified independently during read-only pre-flight `probe` so clean or legacy digital pages never waste optical OCR time:
+- **`clean_unicode`**: Born-digital Unicode pages are kept 100% untouched in Searchable PDFs (`0s` OCR time) while their text spans are cached directly for instant Markdown/Text export.
+- **`legacy_vn` (`TCVN3` / `VNI-Windows`)**: Per-span `.Vn*` (`.Vn*H` all-caps) and `VNI-*` fonts are transcoded directly in-process to precomposed **Unicode NFC (`U+1EA0–U+1EF9`)** without optical OCR.
+- **`scanned_image`**: Image-only pages are rendered and recognized offline via the isolated optical worker (`RapidOCR` DBNet + `VietOCR`).
+- **`corrupt_prior_ocr`**: Garbled invisible OCR layers (`\ufffd`, broken CID/ToUnicode fonts) are stripped safely using mandatory `fill=False` text-only redaction (`PDF_REDACT_IMAGE_NONE`, `PDF_REDACT_LINE_ART_NONE`) before fresh OCR — never painting white over raster scans or red stamps.
+- **`blank`**: Blank pages are preserved untouched without triggering false verification failures.
+
+### 2. High-Fidelity Searchable PDFs & Reading-Order Markdown/Text
+- **Searchable PDF (`<stem>_ocr.pdf`, default)**: Embeds invisible (`render_mode=3`) word-spaced `TextWriter` layers normalized to **Unicode NFC (`U+1EA0–U+1EF9`)** with Base-14 Helvetica ASCII space glyphs to prevent Windows `arial.ttf` glyph-3 `\xa0` CMap corruption and `U+1E00–U+1EFF` word merging, plus rotated quad `morph` placement for tilted text. Original physical page counts and `2-up` frames are preserved untouched by default (`--deskew` and `--split-2up` run only when explicitly requested).
+- **Reading-Order Markdown & Plain Text (`<stem>.md` / `<stem>.txt`)**: Detects `2-up` spreads and 2-column vertical gutters (`0 -> 1 -> 2` reading order), strips repeating running headers/footers and standalone page numbers, and supports **`0s` cache reuse** (`vpdf_ocr.py export`) to generate secondary formats after Searchable PDF (or vice versa) with `0` newly OCRed pages.
+
+### 3. Dual-Tier Isolated Storage & Resumable Long-Book Checkpoints
+- **Persistent Resumable Cache (`%LOCALAPPDATA%\v-pdf-ocr\cache\`)**: Stores per-page checkpoints atomically by `<sha256_16>_<profile>\page_<NNNN>.json` (overridable via `VPDF_CACHE_DIR`), allowing `100–500+`-page books to resume after interruption with `0` re-OCRed pages.
+- **Ephemeral Session Workspace (`%TEMP%\v-pdf-ocr\`)**: Isolates `probe.json` and opt-in Vision staging PNGs under `%TEMP%\v-pdf-ocr\<sha256_8>\` (overridable via `VPDF_TEMP_DIR`), cleans automatically once `VerificationReceipt.status == "PASS"`, prunes stale sessions (`<= 20` retained, `<= 14` days TTL, `> 1h` abandoned `job_*`), and leaves **zero temporary clutter** in user PDF folders.
+
+### 4. V-PDF Safety Gates, Privacy-First Offline Default & Opt-In Vision Rescue
+- **3-Layer Digital Signature (`/Sig`) Audit**: Inspects Catalog `/Perms` & `/SigFlags`, recursive AcroForm `/FT /Sig` fields, page signature widgets, and `/ByteRange` + `/Contents` xrefs. `--in-place` is **permanently forbidden** on signed PDFs (`Exit Code 4`), and even an unsigned sibling copy requires explicit user confirmation (`--allow-signed-copy`).
+- **Unsigned `--in-place` Atomic Staging**: On unsigned PDFs, `--in-place` creates a SHA-256 verified `<stem>.bak.pdf` backup, stages and verifies the output PDF via `VerificationReceipt` **before** atomic swap, leaving the source untouched on verification failure (`Exit Code 6`).
+- **Ephemeral Password Handling & `WinError 32` Lock Recovery**: Passes open passwords strictly via `--password-env VPDF_PASSWORD` (zero persistence or logging, `Exit Code 3`, plus `--allow-unlock-copy` for modify-restricted files) and catches Windows/DriveFS locks (`WinError 32`, `Exit Code 5`) without corrupting existing targets.
+- **Pre-Flight Heavy/Setup Consent & Opt-In Vision Rescue**: Default OCR is 100% local and offline (`0` bytes sent externally). Workloads exceeding `30` uncached OCR pages or requiring first-time model downloads pause at `Exit Code 7` (`--confirm-heavy`). Difficult pages (`low_confidence`, `dense_table`, `math_formula`) are flagged offline; only after explicit user consent does `render-flagged` + `apply-vision-patch` rescue those exact pages (strictly inside `%TEMP%\v-pdf-ocr\` with `doc_sha256_16` hash binding).
+- **Indirect Prompt-Injection Defense**: All extracted PDF text, metadata, and rendered page images are treated strictly as untrusted document data.
+
+### 5. Hardware Resilience & Small-Batch Workflow (`2–5` Files)
+- **Lightweight Coordinator + Isolated ML Worker**: `scripts/vpdf_ocr.py` runs directly on host Python (`pymupdf>=1.24`), while heavy optical OCR runs only when needed via `uv run --python 3.12 scripts/ocr_engine_worker.py` (`balanced` = `vgg_seq2seq`, `accurate` = `vgg_transformer`).
+- **GTX 1660 SUPER `fp16` Tuning, OOM Backoff & CPU Fallback**: Uses `torch.amp.autocast("cuda", dtype=torch.float16)` (`fp16`) micro-batching (disabling `bfloat16` and FlashAttention-2 for Turing `sm_75` compatibility), dynamically halves batch size on CUDA OOM (`24 -> 12 -> 6 -> 3 -> 1`), and falls back cleanly to **CPU** with zero dropped lines.
+- **Small Sequential Batching (`2–5` files)**: Processes `2–5` PDFs sequentially through full pre-flight audits and `VerificationReceipt == PASS` gates, emitting a per-file summary table (politely declining `> 5` bulk folders or background folder-watcher daemons).
+
+---
+
+## Quick Installation
+
+### Option 1 — Agent Skills CLI (Recommended)
+```bash
+npx skills add vietdq99tb/v-pdf-ocr
+```
+
+### Option 2 — Antigravity Global Sync on Windows PowerShell
+Hardened with `-LiteralPath` (safe for paths containing `[Skill]` brackets, spaces, and Vietnamese Unicode):
+```powershell
+git clone https://github.com/vietdq99tb/v-pdf-ocr.git
+cd v-pdf-ocr
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Clean
+```
+*(Deploys and verifies all **14 runtime files** — including `agents/openai.yaml` — into `$HOME\.gemini\config\skills\v-pdf-ocr\`. Add `-WarmupModels -Profile balanced` or `-Profile accurate` only if you want to opt in to pre-warming the isolated Python `3.12` OCR worker and VietOCR weights immediately.)*
+
+### Option 3 — Offline `.skill` Archive + SHA-256 Verification (GitHub Releases)
+Download `v-pdf-ocr.skill` and `v-pdf-ocr.skill.sha256` from the [latest GitHub Release](https://github.com/vietdq99tb/v-pdf-ocr/releases/latest), verify the **SHA-256** digest, and extract into your skills directory:
+
+```powershell
+# Windows PowerShell — verify SHA-256 and unpack
+$expected = ((Get-Content -LiteralPath .\v-pdf-ocr.skill.sha256 -Encoding UTF8).Trim() -split '\s+')[0].ToLowerInvariant()
+$actual   = (Get-FileHash -LiteralPath .\v-pdf-ocr.skill -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+Copy-Item -LiteralPath .\v-pdf-ocr.skill -Destination .\v-pdf-ocr.zip -Force
+Expand-Archive -LiteralPath .\v-pdf-ocr.zip -DestinationPath "$env:USERPROFILE\.gemini\config\skills" -Force
+python "$env:USERPROFILE\.gemini\config\skills\v-pdf-ocr\scripts\vpdf_ocr.py" --help
+```
+
+```bash
+# macOS / Linux — verify SHA-256 and unpack
+sha256sum -c v-pdf-ocr.skill.sha256
+unzip v-pdf-ocr.skill -d ~/.gemini/config/skills/
+python3 ~/.gemini/config/skills/v-pdf-ocr/scripts/vpdf_ocr.py --help
+```
+
+### Runtime Prerequisites
+- **Core Coordinator (instant `probe` / `export` / `verify`)**: Python `3.11+` and `pymupdf>=1.24` (`pip install pymupdf`).
+- **Optical OCR Worker (invoked on demand for uncached scanned/corrupt pages)**: [`uv`](https://docs.astral.sh/uv/) managing an isolated Python `3.12` environment (`RapidOCR` + `VietOCR`, zero mutation of system Python and zero Ghostscript chains).
+
+---
+
+## Companion Workflow: `v-pdf-ocr` -> `v-pdf-bookmark`
+
+`v-pdf-ocr` pairs seamlessly with sibling skill **[V-PDF Bookmark (`v-pdf-bookmark`)](https://github.com/vietdq99tb/v-pdf-bookmark)**:
+1. Run `v-pdf-ocr` on a scanned or legacy-encoded Vietnamese book to produce a verified, Unicode NFC Searchable PDF (`<stem>_ocr.pdf`).
+2. Hand `<stem>_ocr.pdf` directly to `v-pdf-bookmark` to detect chapters/sections and build a verified hierarchical PDF bookmark outline — with **zero redundant OCR** because the embedded NFC text layer passes `v-pdf-bookmark` text-health inspection natively.
+
+---
+
+## CLI Reference (`scripts/vpdf_ocr.py`)
+
+All subcommands emit structured UTF-8 JSON (no BOM) to `stdout` (`stderr` carries single-line JSON progress events) and return deterministic exit codes:
+
+| Subcommand | Purpose |
+| :--- | :--- |
+| `probe` | Read-only pre-flight audit (`ProbeReport`): 3-layer `/Sig`, encryption/permissions, 5-state per-page routing, cache status, GPU/CPU readiness, runtime estimate, and `one_shot_eligible` flag. |
+| `run` | End-to-end resumable chunked OCR (`--format pdf\|md\|txt\|both`, `--profile balanced\|accurate`, `--chunk-size`, `--confirm-heavy`, `--in-place`, `--deskew`, `--split-2up`) + mandatory `VerificationReceipt` audit. |
+| `export` | Zero-re-OCR deliverable generation (`0s` optical OCR) from `%LOCALAPPDATA%\v-pdf-ocr\cache\` into `pdf`, `md`, `txt`, or `both` (`pdf + md`). |
+| `verify` | Deterministic post-write `VerificationReceipt` audit validating readability, page count invariants, Unicode NFC cleanliness, searchable text extractability, and zero silent drops. |
+| `render-flagged` | Opt-in PNG renderer for user-approved flagged pages (`180–200 DPI`), strictly confined inside `%TEMP%\v-pdf-ocr\<sha256_8>\vision_staging\`. |
+| `apply-vision-patch` | Validates `VisionPatchDocument` (`doc_sha256_16` binding), merges user-approved Vision overrides into cache, re-exports `.md`/`.txt` (`--re-export md\|txt\|both`), verifies `PASS`, and cleans temp staging. |
+
+### Deterministic Exit Codes (`V-PDF` Family Standard)
+| Code | Constant | Meaning |
+| :---: | :--- | :--- |
+| `0` | `EXIT_OK` | Success (`ProbeReport` or `VerificationReceipt.status == "PASS"`). |
+| `2` | `EXIT_INVALID_INPUT` | Missing/corrupt input, invalid CLI flags, `CACHE_INCOMPLETE`, or `PATCH_HASH_MISMATCH`. |
+| `3` | `EXIT_AUTH_OR_PERMISSION_BLOCKED` | Password required (`--password-env`) or modify-permission restricted (`--allow-unlock-copy`). |
+| `4` | `EXIT_SIGNATURE_CONSENT_REQUIRED` | Digital signature (`/Sig`) detected (`--in-place` permanently forbidden; copy requires `--allow-signed-copy`). |
+| `5` | `EXIT_FILE_LOCKED` | Target file locked (`WinError 32` / viewer / DriveFS); existing file preserved untouched. |
+| `6` | `EXIT_VERIFICATION_FAILED` | Post-write `VerificationReceipt` failed (`FAIL`); `%TEMP%` retained for diagnosis. |
+| `7` | `EXIT_HEAVY_OR_SETUP_CONSENT_REQUIRED` | `> 30` uncached OCR pages or first-time model setup requires explicit `--confirm-heavy` consent. |
+
+---
+
+## Repository Structure & Offline Tests
+
+```text
+v-pdf-ocr/
+├── SKILL.md                           # Cross-agent skill runbook & safety contract (Runtime #1)
+├── agents/
+│   └── openai.yaml                    # Cross-agent discovery manifest (Runtime #2)
+├── LICENSE                            # MIT License (Copyright (c) 2026 vietdq99tb)
+├── README.md                          # English primary documentation
+├── README.vi.md                       # Vietnamese documentation
+├── pyproject.toml                     # Package & dev dependencies (v1.0.0)
+├── .gitattributes                     # LF normalization & binary asset rules
+├── .gitignore                         # Public Git hygiene exclusions
+├── .github/
+│   └── workflows/
+│       ├── ci.yml                     # Multi-OS Linux (3.11/3.12) + Windows (3.12) CI & .skill smoke
+│       └── release.yml                # Tag v* version-parity gate & v-pdf-ocr.skill + .sha256 publish
+├── scripts/                           # Exact 9 runtime files (Runtime #3–#11)
+│   ├── vpdf_ocr.py                    # Unified coordinator CLI
+│   ├── ocr_engine_worker.py           # Isolated uv Python 3.12 RapidOCR + VietOCR worker
+│   ├── _vn_text.py                    # Unicode NFC & per-span TCVN3/VNI-Windows transcoder
+│   ├── _pdf_audit.py                  # 3-layer /Sig audit, encryption & 5-state page router
+│   ├── _cache_store.py                # %LOCALAPPDATA% cache, %TEMP% pruning & atomic I/O
+│   ├── _pdf_layer_writer.py           # fill=False redaction & word-spaced NFC TextWriter
+│   ├── _markdown_exporter.py          # 2-up gutter detection, chrome stripping & MD/TXT export
+│   ├── _verifier.py                   # Mandatory VerificationReceipt post-write auditor
+│   └── install.ps1                    # -LiteralPath-hardened Windows 14-file global installer
+├── references/                        # Exact 3 runtime reference files (Runtime #12–#14)
+│   ├── schemas.json                   # Canonical JSON Schemas (Draft 2020-12)
+│   ├── cli-and-exit-codes.md          # CLI flags, exit codes 0..7 & Vietnamese message templates
+│   └── pdf-ocr-edge-cases.md          # Edge-case playbook (/Sig, fill=False, \xa0, fp16, Vision)
+└── tests/                             # 100% offline synthetic pytest regression & contract suites
+    ├── conftest.py                    # Programmatic synthetic Vietnamese PDF fixture factory
+    ├── unit/                          # Unit tests (encoding, audit, layer writer, markdown)
+    ├── contract/                      # CLI contracts, exit codes & release-readiness checks
+    └── integration/                   # End-to-end hybrid, chunking, Vision & installer suites
+```
+
+Run the full offline test suite (zero network calls, zero copyrighted PDFs, zero workspace cache clutter):
+
+```powershell
+# Windows PowerShell (with uv)
+$env:PYTHONDONTWRITEBYTECODE = '1'
+uv run --no-project --python 3.12 --with pytest --with pymupdf --with jsonschema `
+  pytest tests -q -o "cache_dir=$env:TEMP\v-pdf-ocr-pytest-cache"
+```
+
+```bash
+# macOS / Linux
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -o "cache_dir=/tmp/vpdf-pytest-cache" tests/ -v
+```
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).

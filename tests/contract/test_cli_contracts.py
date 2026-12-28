@@ -1,0 +1,1080 @@
+"""Contract tests for storage isolation, exit codes, JSON schemas, and CLI gates (T006, extended in T011 & T025)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+import pymupdf
+import pytest
+
+import _cache_store as cs
+import vpdf_ocr
+from conftest import (
+    REPO_ROOT,
+    make_clean_unicode_pdf,
+    make_scanned_pdf,
+    validate_against_schema,
+)
+
+
+def _run_cli(args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "vpdf_ocr.py"), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+
+
+def test_exit_code_constants_match_contract() -> None:
+    assert cs.EXIT_OK == 0
+    assert cs.EXIT_INVALID_INPUT == 2
+    assert cs.EXIT_AUTH_OR_PERMISSION_BLOCKED == 3
+    assert cs.EXIT_SIGNATURE_CONSENT_REQUIRED == 4
+    assert cs.EXIT_FILE_LOCKED == 5
+    assert cs.EXIT_VERIFICATION_FAILED == 6
+    assert cs.EXIT_HEAVY_OR_SETUP_CONSENT_REQUIRED == 7
+
+
+def test_error_envelope_conforms_to_schema() -> None:
+    for code in (2, 3, 4, 5, 7):
+        env = cs.make_error_envelope(f"ERR_{code}", code, "Thông báo lỗi tiếng Việt", {"k": code})
+        validate_against_schema(env, "CliErrorEnvelope")
+
+
+def test_atomic_json_write_utf8_no_bom_lf(tmp_path: Path) -> None:
+    target = tmp_path / "Thư mục [Skill]" / "page_0001.json"
+    payload = {"text": "Tiếng Việt chuẩn NFC: ắ ặ ể ỗ ự đ\nDòng 2"}
+    written = cs.atomic_write_json(target, payload)
+    assert written >= 1
+    raw = target.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" not in raw
+    assert cs.read_json_utf8(target) == payload
+
+
+def test_page_cache_entry_persistence_separate_from_temp(
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    sha16 = "0123456789abcdef"
+    sha8 = sha16[:8]
+    cache_dir = cs.get_doc_cache_dir(sha16, "balanced")
+    session_dir = cs.get_session_dir(sha8)
+    assert cache_dir != session_dir
+    assert str(isolated_vpdf_env["cache_dir"]) in str(cache_dir)
+    assert str(isolated_vpdf_env["temp_dir"]) in str(session_dir)
+
+    entry = {
+        "schema_version": "1.0",
+        "doc_sha256_16": sha16,
+        "profile": "balanced",
+        "page_num": 1,
+        "routing_mode": "scanned_image",
+        "legacy_encoding": None,
+        "width_pt": 595.0,
+        "height_pt": 842.0,
+        "rotation_deg": 0,
+        "is_2up_spread": False,
+        "lines": [
+            {
+                "bbox_pt": [72.0, 80.0, 400.0, 96.0],
+                "quad_pt": None,
+                "angle_deg": 0.0,
+                "text_nfc": "Tiếng Việt chuẩn NFC: ắ ặ ể ỗ ự đ",
+                "confidence": 0.97,
+                "column_index": 0,
+            }
+        ],
+        "mean_confidence": 0.97,
+        "complexity_flags": [],
+        "vision_override": None,
+        "updated_at_utc": cs.utc_now_iso(),
+    }
+    validate_against_schema(entry, "PageCacheEntry")
+    saved = cs.save_page_cache_entry(cache_dir, entry)
+    assert saved.name == "page_0001.json"
+
+    loaded = cs.load_page_cache_entry(cache_dir, 1)
+    assert loaded == entry
+    assert cs.list_cached_pages(cache_dir, sha16, "balanced") == {1}
+
+    # Cleaning %TEMP% session MUST NOT touch persistent %LOCALAPPDATA% cache
+    (session_dir / "probe.json").write_text("{}", encoding="utf-8")
+    assert cs.cleanup_session_temp(sha8) is True
+    assert not session_dir.exists()
+    assert cs.load_page_cache_entry(cache_dir, 1) == entry
+
+
+def test_temp_session_pruning_policy(isolated_vpdf_env: dict[str, Path]) -> None:
+    assert cs.TempSessionStorePolicy.MAX_RETAINED_SESSIONS == 20
+    assert cs.TempSessionStorePolicy.SESSION_TTL_SECONDS == 14 * 86400
+    assert cs.TempSessionStorePolicy.ABANDONED_JOB_GRACE_SECONDS == 3600
+
+    temp_root = cs.get_temp_root()
+    now = time.time()
+
+    # 1. Create 23 recent <sha256_8> session dirs with staggered mtimes
+    for i in range(23):
+        d = temp_root / f"aaaa{i:04x}"
+        d.mkdir(parents=True, exist_ok=True)
+        ts = now - (23 - i) * 60
+        os.utime(d, (ts, ts))
+
+    # 2. Create 1 expired (>14 days) session dir
+    expired = temp_root / "deadbeef"
+    expired.mkdir(parents=True, exist_ok=True)
+    old_ts = now - (15 * 86400)
+    os.utime(expired, (old_ts, old_ts))
+
+    # 3. Create 1 abandoned job_* dir (>1 hour), 1 active job_* dir (<1 hour),
+    # plus 1 abandoned top-level job_* file (>1 hour) and 1 active top-level job_* file (<1 hour)
+    abandoned_job = temp_root / "job_20260101000000"
+    abandoned_job.mkdir(parents=True, exist_ok=True)
+    os.utime(abandoned_job, (now - 7200, now - 7200))
+
+    active_job = temp_root / "job_20261227120000"
+    active_job.mkdir(parents=True, exist_ok=True)
+    os.utime(active_job, (now - 300, now - 300))
+
+    abandoned_job_file = temp_root / "job_20260101000000_probe.json"
+    abandoned_job_file.write_text("{}", encoding="utf-8")
+    os.utime(abandoned_job_file, (now - 7200, now - 7200))
+
+    active_job_file = temp_root / "job_20261227120000_probe.json"
+    active_job_file.write_text("{}", encoding="utf-8")
+    os.utime(active_job_file, (now - 300, now - 300))
+
+    stats = cs.prune_temp_sessions(now_ts=now)
+    assert not expired.exists()
+    assert not abandoned_job.exists()
+    assert active_job.exists()
+    assert not abandoned_job_file.exists()
+    assert active_job_file.exists()
+    remaining_sha_dirs = [p for p in temp_root.iterdir() if p.is_dir() and not p.name.startswith("job_")]
+    assert len(remaining_sha_dirs) == 20
+    assert stats["pruned_sessions"] >= 4
+    assert stats["pruned_jobs"] == 2
+
+    # Verify SKILL.md uses nested job_<timestamp>\probe.json directory (T041)
+    skill_md = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    assert r"job_$(Get-Date -Format 'yyyyMMddHHmmss')\probe.json" in skill_md
+    assert r"job_$(Get-Date -Format 'yyyyMMddHHmmss')_probe.json" not in skill_md
+
+
+def test_cli_probe_and_invalid_input_exit_2(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    # Missing file -> Exit 2
+    missing = _run_cli(["probe", "--pdf", str(tmp_path / "missing.pdf")], env_extra=env)
+    assert missing.returncode == 2
+    validate_against_schema(json.loads(missing.stdout), "CliErrorEnvelope")
+
+    # Non-PDF file -> Exit 2
+    not_pdf = tmp_path / "fake.pdf"
+    not_pdf.write_text("not a pdf", encoding="utf-8")
+    bad = _run_cli(["probe", "--pdf", str(not_pdf)], env_extra=env)
+    assert bad.returncode == 2
+    validate_against_schema(json.loads(bad.stdout), "CliErrorEnvelope")
+
+    # Valid PDF -> Exit 0 + ProbeReport schema
+    valid_pdf = make_clean_unicode_pdf(tmp_path / "valid.pdf")
+    out_probe = isolated_vpdf_env["temp_dir"] / "probe_out.json"
+    ok = _run_cli(["probe", "--pdf", str(valid_pdf), "--out", str(out_probe)], env_extra=env)
+    assert ok.returncode == 0, ok.stderr
+    report = json.loads(ok.stdout)
+    validate_against_schema(report, "ProbeReport")
+    assert out_probe.is_file()
+
+
+def test_cli_run_heavy_gate_exit_7_for_models_unready_and_over_30_pages(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    short_scan = make_scanned_pdf(
+        tmp_path / "short_scan.pdf",
+        page_texts=[["Trang 1 tiếng Việt"], ["Trang 2 tiếng Việt"]],
+        dpi=72,
+    )
+    # Models not ready -> Exit 7
+    env_unready = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+        "VPDF_MOCK_MODELS_READY": "0",
+    }
+    res_setup = _run_cli(["run", "--pdf", str(short_scan), "--format", "pdf"], env_extra=env_unready)
+    assert res_setup.returncode == 7
+    env_payload = json.loads(res_setup.stdout)
+    validate_against_schema(env_payload, "CliErrorEnvelope")
+    assert env_payload["error_code"] == "HEAVY_OR_SETUP_CONSENT_REQUIRED"
+
+
+def test_verifier_and_cli_verify_detect_pass_and_fail_exit_6(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    import _verifier as verifier
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    src = make_scanned_pdf(
+        tmp_path / "verify_src.pdf",
+        page_texts=[["Trang 1 văn bản"], ["Trang 2 văn bản"]],
+        dpi=72,
+    )
+    run_res = _run_cli(["run", "--pdf", str(src), "--format", "pdf"], env_extra=env)
+    assert run_res.returncode == 0, run_res.stderr
+    out_pdf = tmp_path / "verify_src_ocr.pdf"
+
+    # CLI verify PASS
+    ver_ok = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(out_pdf)],
+        env_extra=env,
+    )
+    assert ver_ok.returncode == 0, ver_ok.stderr
+    receipt_ok = json.loads(ver_ok.stdout)
+    validate_against_schema(receipt_ok, "VerificationReceipt")
+    assert receipt_ok["status"] == "PASS"
+
+    # Corrupt output by deleting a page -> MUST return Exit 6 + status FAIL
+    bad_pdf = tmp_path / "truncated_ocr.pdf"
+    with pymupdf.open(str(out_pdf)) as doc:
+        doc.delete_page(1)
+        doc.save(str(bad_pdf))
+
+    ver_fail = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(bad_pdf)],
+        env_extra=env,
+    )
+    assert ver_fail.returncode == 6
+    receipt_fail = json.loads(ver_fail.stdout)
+    validate_against_schema(receipt_fail, "VerificationReceipt")
+    assert receipt_fail["status"] == "FAIL"
+    assert receipt_fail["exit_code"] == 6
+    assert receipt_fail["zero_silent_drops"] is False
+    assert len(receipt_fail["errors"]) >= 1
+
+    # Also test NFD text file detection directly in _verifier
+    bad_md = tmp_path / "nfd_broken.md"
+    bad_md.write_text(unicodedata.normalize("NFD", "Tiếng Việt bị NFD\n"), encoding="utf-8")
+    receipt_nfd = verifier.verify_outputs(
+        source_pdf=src,
+        output_texts=[("md", bad_md)],
+        profile="balanced",
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(receipt_nfd, "VerificationReceipt")
+    assert receipt_nfd["status"] == "FAIL"
+    assert receipt_nfd["nfc_clean"] is False
+
+
+def test_us4_signature_exit_4_ban_in_place_and_allow_signed_copy(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    from conftest import make_signed_pdf
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    signed = make_signed_pdf(tmp_path / "hopdong_kyso.pdf", layer="all")
+    orig_sha = cs.sha256_file(signed)
+
+    # 1. Default run without --allow-signed-copy -> Exit 4
+    r_block = _run_cli(["run", "--pdf", str(signed), "--format", "pdf"], env_extra=env)
+    assert r_block.returncode == 4
+    validate_against_schema(json.loads(r_block.stdout), "CliErrorEnvelope")
+    assert cs.sha256_file(signed) == orig_sha
+
+    # 2. --in-place on signed PDF MUST be permanently forbidden EVEN WITH --allow-signed-copy!
+    r_inplace = _run_cli(
+        ["run", "--pdf", str(signed), "--format", "pdf", "--in-place", "--allow-signed-copy"],
+        env_extra=env,
+    )
+    assert r_inplace.returncode == 4
+    env_err = json.loads(r_inplace.stdout)
+    validate_against_schema(env_err, "CliErrorEnvelope")
+    assert env_err["error_code"] == "SIGNATURE_IN_PLACE_FORBIDDEN"
+    assert cs.sha256_file(signed) == orig_sha
+
+    # 3. Derivative copy with --allow-signed-copy succeeds and preserves original byte-for-byte
+    r_copy = _run_cli(
+        ["run", "--pdf", str(signed), "--format", "pdf", "--allow-signed-copy"],
+        env_extra=env,
+    )
+    assert r_copy.returncode == 0, r_copy.stderr
+    receipt = json.loads(r_copy.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "PASS"
+    assert receipt["source_untouched"] is True
+    assert cs.sha256_file(signed) == orig_sha
+    assert (tmp_path / "hopdong_kyso_ocr.pdf").is_file()
+
+
+def test_us4_encrypted_password_env_exit_3_and_zero_secret_leakage(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    from conftest import make_encrypted_pdf
+
+    secret = "BiMatTuyetDoi_98765!"
+    enc_pdf = make_encrypted_pdf(
+        tmp_path / "baomat.pdf", user_pw=secret, allow_modify=False
+    )
+    base_env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # Missing password -> Exit 3
+    r_nopw = _run_cli(["run", "--pdf", str(enc_pdf), "--format", "pdf"], env_extra=base_env)
+    assert r_nopw.returncode == 3
+    validate_against_schema(json.loads(r_nopw.stdout), "CliErrorEnvelope")
+
+    # Correct password without --allow-unlock-copy on modify-restricted PDF -> Exit 3
+    pw_env = {**base_env, "VPDF_PASSWORD": secret}
+    r_nomod = _run_cli(
+        ["run", "--pdf", str(enc_pdf), "--format", "pdf", "--password-env", "VPDF_PASSWORD"],
+        env_extra=pw_env,
+    )
+    assert r_nomod.returncode == 3
+    assert secret not in r_nomod.stdout and secret not in r_nomod.stderr
+
+    # With --allow-unlock-copy -> succeeds and zero secret leakage across stdout/stderr/temp/cache
+    r_ok = _run_cli(
+        [
+            "run",
+            "--pdf",
+            str(enc_pdf),
+            "--format",
+            "pdf",
+            "--password-env",
+            "VPDF_PASSWORD",
+            "--allow-unlock-copy",
+        ],
+        env_extra=pw_env,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert secret not in r_ok.stdout and secret not in r_ok.stderr
+    for root_dir in (isolated_vpdf_env["temp_dir"], isolated_vpdf_env["cache_dir"]):
+        for f in root_dir.rglob("*"):
+            if f.is_file():
+                assert secret not in f.read_text(encoding="utf-8", errors="ignore")
+
+
+def _run_locked_cli_in_process(
+    args: list[str],
+    locked_target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[int, str]:
+    """Portable POSIX lock simulation: force os.replace onto locked_target to raise PermissionError."""
+    orig_replace = os.replace
+    target_resolved = locked_target.resolve()
+
+    def _fake_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst).resolve() == target_resolved:
+            raise PermissionError(13, "Permission denied", str(locked_target))
+        orig_replace(src, dst)
+
+    buf = io.StringIO()
+    with monkeypatch.context() as mp:
+        mp.setenv("VPDF_OCR_MOCK_BACKEND", "1")
+        mp.setattr(os, "replace", _fake_replace)
+        mp.setattr(sys, "stdout", buf)
+        rc = vpdf_ocr.main(args)
+    return rc, buf.getvalue()
+
+
+def test_us4_winerror_32_locked_target_exit_5_preserves_existing_file(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    src = make_scanned_pdf(tmp_path / "locked_demo.pdf", page_texts=[["Trang khóa ghi"]], dpi=72)
+    r1 = _run_cli(["run", "--pdf", str(src), "--format", "pdf"], env_extra=env)
+    assert r1.returncode == 0
+    out_pdf = tmp_path / "locked_demo_ocr.pdf"
+    before_bytes = out_pdf.read_bytes()
+
+    if sys.platform == "win32":
+        # Hold open handle on Windows so os.replace raises WinError 32 / PermissionError
+        with open(out_pdf, "rb"):
+            r_lock = _run_cli(["export", "--pdf", str(src), "--format", "pdf"], env_extra=env)
+        lock_rc, lock_stdout = r_lock.returncode, r_lock.stdout
+    else:
+        lock_rc, lock_stdout = _run_locked_cli_in_process(
+            ["export", "--pdf", str(src), "--format", "pdf"],
+            out_pdf,
+            monkeypatch,
+        )
+
+    assert lock_rc == 5, f"expected 5, got {lock_rc}: {lock_stdout}"
+    err_env = json.loads(lock_stdout)
+    validate_against_schema(err_env, "CliErrorEnvelope")
+    assert err_env["error_code"] == "FILE_LOCKED"
+    assert out_pdf.read_bytes() == before_bytes
+    assert not list(tmp_path.glob("*.tmp.pdf"))
+
+
+def test_us4_unsigned_in_place_bak_swap_and_opt_in_deskew_split_2up(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    from conftest import make_2up_spread_pdf
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # 1. Unsigned --in-place creates verified <stem>.bak.pdf backup & swaps atomically
+    src = make_scanned_pdf(tmp_path / "inplace_doc.pdf", page_texts=[["Trang 1 tiếng Việt"]], dpi=72)
+    orig_sha = cs.sha256_file(src)
+    r_ip = _run_cli(["run", "--pdf", str(src), "--format", "pdf", "--in-place"], env_extra=env)
+    assert r_ip.returncode == 0, r_ip.stderr
+    rec_ip = json.loads(r_ip.stdout)
+    validate_against_schema(rec_ip, "VerificationReceipt")
+    assert rec_ip["status"] == "PASS"
+    assert rec_ip["source_untouched"] is False
+    bak = tmp_path / "inplace_doc.bak.pdf"
+    assert bak.is_file()
+    assert rec_ip["backup_path"] == str(bak.resolve())
+    assert cs.sha256_file(bak) == orig_sha
+    with pymupdf.open(str(src)) as d:
+        assert "TIẾNG VIỆT" in d[0].get_text("text")
+
+    # 2. Opt-in --deskew
+    skew_src = make_scanned_pdf(tmp_path / "skew_doc.pdf", page_texts=[["Trang nghiêng"]], dpi=72)
+    r_deskew = _run_cli(["run", "--pdf", str(skew_src), "--format", "pdf", "--deskew"], env_extra=env)
+    assert r_deskew.returncode == 0, r_deskew.stderr
+    rec_d = json.loads(r_deskew.stdout)
+    validate_against_schema(rec_d, "VerificationReceipt")
+    assert rec_d["outputs"][0]["geometry_mode"] == "deskew"
+    assert rec_d["page_count_after"] == 1
+
+    # 3. Opt-in --split-2up doubles 2 spreads -> 4 single pages
+    spread2 = make_2up_spread_pdf(tmp_path / "spread2.pdf", num_spreads=2, as_scanned=True)
+    r_split = _run_cli(["run", "--pdf", str(spread2), "--format", "pdf", "--split-2up"], env_extra=env)
+    assert r_split.returncode == 0, r_split.stderr
+    rec_s = json.loads(r_split.stdout)
+    validate_against_schema(rec_s, "VerificationReceipt")
+    assert rec_s["status"] == "PASS"
+    assert rec_s["outputs"][0]["geometry_mode"] == "split_2up"
+    assert rec_s["page_count_before"] == 2
+    assert rec_s["page_count_after"] == 4
+
+
+def test_t036_in_place_verification_failure_leaves_source_untouched(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T036 (FR-016): --in-place MUST stage & verify BEFORE os.replace so Exit 6 leaves src_path byte-for-byte untouched."""
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    src = make_scanned_pdf(tmp_path / "inplace_fail.pdf", page_texts=[["Trang kiểm định lỗi"]], dpi=72)
+    orig_bytes = src.read_bytes()
+    orig_sha = cs.sha256_file(src)
+
+    # Pre-seed cache with a non-empty lines list whose only text is whitespace so staged PDF extracts empty text -> Exit 6 FAIL
+    cdir = cs.get_doc_cache_dir(orig_sha[:16], "balanced", create=True)
+    cs.save_page_cache_entry(
+        cdir,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": orig_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": [72.0, 80.0, 300.0, 96.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "   ",
+                    "confidence": 0.9,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.9,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
+    )
+
+    res = _run_cli(["export", "--pdf", str(src), "--format", "pdf", "--in-place"], env_extra=env)
+    assert res.returncode == 6, f"expected 6, got {res.returncode}: {res.stdout}\n{res.stderr}"
+    receipt = json.loads(res.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "FAIL"
+    assert receipt["exit_code"] == 6
+    assert receipt["searchable_text_valid"] is False
+    assert receipt["source_untouched"] is True
+    assert receipt["temp_cleaned"] is False
+    # Source PDF MUST stay byte-for-byte untouched and staged temp file MUST be cleaned
+    assert src.read_bytes() == orig_bytes
+    assert cs.sha256_file(src) == orig_sha
+    assert not list(tmp_path.glob("*.tmp.pdf"))
+
+    # Also verify WinError 32 lock during --in-place atomic swap returns Exit 5 with src untouched
+    lock_src = make_scanned_pdf(tmp_path / "inplace_lock.pdf", page_texts=[["Trang khóa ghi in-place"]], dpi=72)
+    lock_orig_bytes = lock_src.read_bytes()
+    # Populate valid cache first via normal sibling run
+    r_cache = _run_cli(["run", "--pdf", str(lock_src), "--format", "pdf"], env_extra=env)
+    assert r_cache.returncode == 0
+    if sys.platform == "win32":
+        with open(lock_src, "rb"):
+            r_lock = _run_cli(["export", "--pdf", str(lock_src), "--format", "pdf", "--in-place"], env_extra=env)
+        ip_lock_rc, ip_lock_stdout = r_lock.returncode, r_lock.stdout
+    else:
+        ip_lock_rc, ip_lock_stdout = _run_locked_cli_in_process(
+            ["export", "--pdf", str(lock_src), "--format", "pdf", "--in-place"],
+            lock_src,
+            monkeypatch,
+        )
+    assert ip_lock_rc == 5, f"expected 5, got {ip_lock_rc}: {ip_lock_stdout}"
+    validate_against_schema(json.loads(ip_lock_stdout), "CliErrorEnvelope")
+    assert lock_src.read_bytes() == lock_orig_bytes
+    assert not list(tmp_path.glob("*.tmp.pdf"))
+
+
+def test_t038_apply_vision_patch_strict_schema_and_profile_resolution(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T038: Strict VisionPatchDocument validation (additionalProperties=false, profile enum, strict int page_num)
+    and --profile default=None inheriting patch_doc['profile'] while rejecting explicit mismatch.
+    """
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    src = make_scanned_pdf(
+        tmp_path / "vision_strict.pdf",
+        page_texts=[["Trang 1 mẫu"], ["Trang 2 mẫu"]],
+        dpi=72,
+    )
+    # Cache under 'accurate' profile (NOT 'balanced'!)
+    r_run = _run_cli(["run", "--pdf", str(src), "--format", "md", "--profile", "accurate"], env_extra=env)
+    assert r_run.returncode == 0, r_run.stderr
+    sha16 = cs.sha256_file(src)[:16]
+    stage = isolated_vpdf_env["temp_dir"] / "vision_checks"
+    stage.mkdir(parents=True, exist_ok=True)
+
+    invalid_cases = [
+        (
+            "extra_root_prop.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "profile": "accurate",
+                "patches": [{"page_num": 1, "markdown_nfc": "OK"}],
+                "unexpected_root": True,
+            },
+        ),
+        (
+            "extra_item_prop.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "profile": "accurate",
+                "patches": [{"page_num": 1, "markdown_nfc": "OK", "unexpected_item": 123}],
+            },
+        ),
+        (
+            "invalid_profile.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "profile": "turbo",
+                "patches": [{"page_num": 1, "markdown_nfc": "OK"}],
+            },
+        ),
+        (
+            "missing_profile.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "patches": [{"page_num": 1, "markdown_nfc": "OK"}],
+            },
+        ),
+        (
+            "bool_page_num.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "profile": "accurate",
+                "patches": [{"page_num": True, "markdown_nfc": "OK"}],
+            },
+        ),
+        (
+            "bad_plain_text_type.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "profile": "accurate",
+                "patches": [{"page_num": 1, "markdown_nfc": "OK", "plain_text_nfc": 12345}],
+            },
+        ),
+        (
+            "bad_notes_type.json",
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16,
+                "profile": "accurate",
+                "patches": [{"page_num": 1, "markdown_nfc": "OK", "notes": ["bad"]}],
+            },
+        ),
+    ]
+    for fname, payload in invalid_cases:
+        pfile = stage / fname
+        cs.atomic_write_json(pfile, payload)
+        res = _run_cli(["apply-vision-patch", "--pdf", str(src), "--patch", str(pfile)], env_extra=env)
+        assert res.returncode == 2, f"{fname}: expected 2, got {res.returncode}: {res.stdout}"
+        err = json.loads(res.stdout)
+        validate_against_schema(err, "CliErrorEnvelope")
+        assert err["error_code"] == "INVALID_INPUT"
+
+    # Valid patch targeting 'accurate' profile
+    valid_patch = stage / "valid_accurate.json"
+    cs.atomic_write_json(
+        valid_patch,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": sha16,
+            "profile": "accurate",
+            "patches": [{"page_num": 2, "markdown_nfc": "## Bản vá Accurate chuẩn NFC"}],
+        },
+    )
+
+    # Explicit CLI --profile mismatching patch_doc['profile'] -> Exit 2
+    r_mismatch = _run_cli(
+        ["apply-vision-patch", "--pdf", str(src), "--patch", str(valid_patch), "--profile", "balanced"],
+        env_extra=env,
+    )
+    assert r_mismatch.returncode == 2
+    validate_against_schema(json.loads(r_mismatch.stdout), "CliErrorEnvelope")
+
+    # Omitted --profile MUST inherit patch_doc['profile'] ('accurate') and succeed!
+    r_ok = _run_cli(
+        ["apply-vision-patch", "--pdf", str(src), "--patch", str(valid_patch)],
+        env_extra=env,
+    )
+    assert r_ok.returncode == 0, f"stderr={r_ok.stderr}\nstdout={r_ok.stdout}"
+    rec = json.loads(r_ok.stdout)
+    validate_against_schema(rec, "VerificationReceipt")
+    assert rec["status"] == "PASS"
+    assert "Bản vá Accurate chuẩn NFC" in (tmp_path / "vision_strict.md").read_text(encoding="utf-8")
+
+
+def test_t039_standalone_uncached_verify_and_in_place_backup_baseline(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T039 (FR-020): Standalone verify without cache MUST fail Exit 6 on un-OCRed scanned PDFs,
+    pass on valid OCRed PDFs, and use --in-place-backup as baseline for parse_page_spec.
+    """
+    import shutil
+    from conftest import make_2up_spread_pdf
+
+    empty_cache = tmp_path / "empty_cache_dir"
+    empty_cache.mkdir(parents=True, exist_ok=True)
+    uncached_env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(empty_cache),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # 1. Un-OCRed scanned PDF passed as --output-pdf with NO cache -> MUST fail Exit 6!
+    raw_scan = make_scanned_pdf(
+        tmp_path / "unocred_scan.pdf",
+        page_texts=[["Trang scan chưa có lớp chữ"], ["Trang 2 scan chưa OCR"]],
+        dpi=72,
+    )
+    raw_copy = tmp_path / "unocred_copy.pdf"
+    shutil.copy2(str(raw_scan), str(raw_copy))
+
+    ver_unocred = _run_cli(
+        ["verify", "--source-pdf", str(raw_scan), "--output-pdf", str(raw_copy)],
+        env_extra=uncached_env,
+    )
+    assert ver_unocred.returncode == 6, f"expected 6, got {ver_unocred.returncode}: {ver_unocred.stdout}"
+    rec_fail = json.loads(ver_unocred.stdout)
+    validate_against_schema(rec_fail, "VerificationReceipt")
+    assert rec_fail["status"] == "FAIL"
+    assert rec_fail["searchable_text_valid"] is False
+    assert rec_fail["routing_counts"]["scanned_image"] == 2
+
+    # 2. Legitimately OCRed PDF verified with NO cache present -> MUST pass Exit 0!
+    run_env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    r_ocr = _run_cli(["run", "--pdf", str(raw_scan), "--format", "pdf"], env_extra=run_env)
+    assert r_ocr.returncode == 0
+    ocr_pdf = tmp_path / "unocred_scan_ocr.pdf"
+
+    ver_ok = _run_cli(
+        ["verify", "--source-pdf", str(raw_scan), "--output-pdf", str(ocr_pdf)],
+        env_extra=uncached_env,
+    )
+    assert ver_ok.returncode == 0, ver_ok.stdout
+    rec_ok = json.loads(ver_ok.stdout)
+    validate_against_schema(rec_ok, "VerificationReceipt")
+    assert rec_ok["status"] == "PASS"
+    assert rec_ok["searchable_text_valid"] is True
+
+    # 3. Standalone verify with --in-place-backup uses backup page count as baseline for parse_page_spec
+    spread_ip = make_2up_spread_pdf(tmp_path / "spread_ip.pdf", num_spreads=2, as_scanned=True)
+    r_ip_split = _run_cli(
+        ["run", "--pdf", str(spread_ip), "--format", "pdf", "--in-place", "--split-2up"],
+        env_extra=run_env,
+    )
+    assert r_ip_split.returncode == 0, r_ip_split.stderr
+    bak = tmp_path / "spread_ip.bak.pdf"
+    assert bak.is_file()
+
+    # Now spread_ip has 4 pages while bak has 2 pages: passing --pages 3-4 against 2-page backup MUST fail Exit 2!
+    ver_oob = _run_cli(
+        [
+            "verify",
+            "--source-pdf",
+            str(spread_ip),
+            "--output-pdf",
+            str(spread_ip),
+            "--in-place-backup",
+            str(bak),
+            "--pages",
+            "3-4",
+            "--expect-split-2up",
+        ],
+        env_extra=uncached_env,
+    )
+    assert ver_oob.returncode == 2
+    validate_against_schema(json.loads(ver_oob.stdout), "CliErrorEnvelope")
+
+    # Passing --pages 1-2 against 2-page backup MUST pass Exit 0 with page_count_before==2, page_count_after==4
+    ver_ip = _run_cli(
+        [
+            "verify",
+            "--source-pdf",
+            str(spread_ip),
+            "--output-pdf",
+            str(spread_ip),
+            "--in-place-backup",
+            str(bak),
+            "--pages",
+            "1-2",
+            "--expect-split-2up",
+        ],
+        env_extra=uncached_env,
+    )
+    assert ver_ip.returncode == 0, ver_ip.stdout
+    rec_ip = json.loads(ver_ip.stdout)
+    validate_against_schema(rec_ip, "VerificationReceipt")
+    assert rec_ip["status"] == "PASS"
+    assert rec_ip["page_count_before"] == 2
+    assert rec_ip["page_count_after"] == 4
+
+
+def test_t042_argparse_errors_emit_cli_error_envelope_and_help_exits_0() -> None:
+    """T042: Invalid flags, missing required args, and unknown subcommands MUST emit CliErrorEnvelope JSON on stdout (Exit 2),
+    while --help still exits 0 cleanly.
+    """
+    for bad_args in (
+        ["probe", "--unknown-flag-xyz"],
+        ["probe"],
+        ["not-a-subcommand"],
+    ):
+        res = _run_cli(bad_args)
+        assert res.returncode == 2, f"args={bad_args}: expected 2, got {res.returncode}"
+        payload = json.loads(res.stdout)
+        validate_against_schema(payload, "CliErrorEnvelope")
+        assert payload["status"] == "ERROR"
+        assert payload["error_code"] == "INVALID_INPUT"
+        assert payload["exit_code"] == 2
+
+    for help_args in (["--help"], ["probe", "--help"], ["run", "--help"]):
+        res_h = _run_cli(help_args)
+        assert res_h.returncode == 0, f"args={help_args}: stderr={res_h.stderr}"
+        assert "usage:" in res_h.stdout.lower()
+
+
+def test_t046_apply_vision_patch_atomic_cache_validation_and_cached_pages_reused(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T046 (FR-019): cmd_apply_vision_patch MUST validate all target_pages & patched pages exist in cache
+    BEFORE writing any vision_override to disk (0 cache mutations on CACHE_INCOMPLETE Exit 2), AND
+    report accurate cached_pages_reused from report['cache_status']['cached_pages'].
+    """
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # 1. Build & cache a 3-page scanned PDF, then remove page 2 from cache
+    src_scan = make_scanned_pdf(
+        tmp_path / "atomic_patch_3p.pdf",
+        page_texts=[["Trang 1 gốc"], ["Trang 2 gốc"], ["Trang 3 gốc"]],
+        dpi=72,
+    )
+    r_run = _run_cli(["run", "--pdf", str(src_scan), "--format", "pdf"], env_extra=env)
+    assert r_run.returncode == 0, r_run.stderr
+
+    sha16 = cs.sha256_file(src_scan)[:16]
+    cdir = isolated_vpdf_env["cache_dir"] / f"{sha16}_balanced"
+    p1_file = cdir / "page_0001.json"
+    p2_file = cdir / "page_0002.json"
+    p3_file = cdir / "page_0003.json"
+    assert p1_file.is_file() and p2_file.is_file() and p3_file.is_file()
+
+    # Delete page 2 to simulate incomplete cache, snapshot page 1 & page 3 bytes
+    p2_file.unlink()
+    p1_before = p1_file.read_bytes()
+    p3_before = p3_file.read_bytes()
+
+    stage = isolated_vpdf_env["temp_dir"] / "t046_stage"
+    stage.mkdir(parents=True, exist_ok=True)
+
+    # 1a. Patch targets [1, 2] where page 1 IS cached and page 2 is missing -> Exit 2, ZERO mutations!
+    patch_12 = stage / "patch_12.json"
+    cs.atomic_write_json(
+        patch_12,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": sha16,
+            "profile": "balanced",
+            "patches": [
+                {"page_num": 1, "markdown_nfc": "## Bản vá trang 1 không được ghi"},
+                {"page_num": 2, "markdown_nfc": "## Bản vá trang 2 thiếu cache"},
+            ],
+        },
+    )
+    r_inc_12 = _run_cli(["apply-vision-patch", "--pdf", str(src_scan), "--patch", str(patch_12)], env_extra=env)
+    assert r_inc_12.returncode == 2, f"expected 2, got {r_inc_12.returncode}: {r_inc_12.stdout}"
+    err_12 = json.loads(r_inc_12.stdout)
+    validate_against_schema(err_12, "CliErrorEnvelope")
+    assert err_12["error_code"] == "CACHE_INCOMPLETE"
+    assert 2 in err_12["details"]["missing_pages"]
+    assert p1_file.read_bytes() == p1_before, "page_0001.json was mutated despite CACHE_INCOMPLETE!"
+    assert p3_file.read_bytes() == p3_before
+    assert not p2_file.exists()
+
+    # 1b. Patch targets ONLY page [1] while unpatched target page 2 is missing -> Exit 2, ZERO mutations!
+    patch_1 = stage / "patch_1.json"
+    cs.atomic_write_json(
+        patch_1,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": sha16,
+            "profile": "balanced",
+            "patches": [{"page_num": 1, "markdown_nfc": "## Bản vá trang 1 vẫn không được ghi"}],
+        },
+    )
+    r_inc_1 = _run_cli(["apply-vision-patch", "--pdf", str(src_scan), "--patch", str(patch_1)], env_extra=env)
+    assert r_inc_1.returncode == 2, f"expected 2, got {r_inc_1.returncode}: {r_inc_1.stdout}"
+    err_1 = json.loads(r_inc_1.stdout)
+    validate_against_schema(err_1, "CliErrorEnvelope")
+    assert err_1["error_code"] == "CACHE_INCOMPLETE"
+    assert 2 in err_1["details"]["missing_pages"]
+    assert p1_file.read_bytes() == p1_before, "page_0001.json was mutated when unpatched target page was missing!"
+    assert p3_file.read_bytes() == p3_before
+
+    # 2. Verify accurate cached_pages_reused on an uncached clean_unicode PDF (0 on first pass, 2 on second)
+    clean_pdf = make_clean_unicode_pdf(tmp_path / "clean_patch_reuse.pdf")
+    clean_sha16 = cs.sha256_file(clean_pdf)[:16]
+    clean_patch = stage / "clean_patch.json"
+    cs.atomic_write_json(
+        clean_patch,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": clean_sha16,
+            "profile": "balanced",
+            "patches": [{"page_num": 1, "markdown_nfc": "## Bản vá trang 1 chuẩn NFC"}],
+        },
+    )
+    r_c1 = _run_cli(["apply-vision-patch", "--pdf", str(clean_pdf), "--patch", str(clean_patch)], env_extra=env)
+    assert r_c1.returncode == 0, f"stderr={r_c1.stderr}\nstdout={r_c1.stdout}"
+    rec_c1 = json.loads(r_c1.stdout)
+    validate_against_schema(rec_c1, "VerificationReceipt")
+    assert rec_c1["status"] == "PASS"
+    assert rec_c1["cached_pages_reused"] == 0
+    assert rec_c1["newly_ocred_pages"] == 0
+
+    r_c2 = _run_cli(["apply-vision-patch", "--pdf", str(clean_pdf), "--patch", str(clean_patch)], env_extra=env)
+    assert r_c2.returncode == 0, f"stderr={r_c2.stderr}\nstdout={r_c2.stdout}"
+    rec_c2 = json.loads(r_c2.stdout)
+    validate_against_schema(rec_c2, "VerificationReceipt")
+    assert rec_c2["status"] == "PASS"
+    assert rec_c2["cached_pages_reused"] == 2
+    assert rec_c2["newly_ocred_pages"] == 0
+
+
+def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_outputs(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T048 (data-model.md §5): verify_outputs MUST set zero_silent_drops=False whenever no outputs
+    are specified, a PDF output is missing/empty/unreadable or drops pages (non-split or split-2up),
+    or a text deliverable is missing/empty/unreadable.
+    """
+    import _verifier as verifier
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    src = make_scanned_pdf(
+        tmp_path / "drop_audit_src.pdf",
+        page_texts=[["Trang 1 kiểm định"], ["Trang 2 kiểm định"]],
+        dpi=72,
+    )
+    run_res = _run_cli(["run", "--pdf", str(src), "--format", "pdf"], env_extra=env)
+    assert run_res.returncode == 0, run_res.stderr
+    valid_out_pdf = tmp_path / "drop_audit_src_ocr.pdf"
+
+    # 1. No outputs specified -> Exit 6 & zero_silent_drops is False
+    r_none = _run_cli(["verify", "--source-pdf", str(src)], env_extra=env)
+    assert r_none.returncode == 6
+    rec_none = json.loads(r_none.stdout)
+    validate_against_schema(rec_none, "VerificationReceipt")
+    assert rec_none["status"] == "FAIL"
+    assert rec_none["zero_silent_drops"] is False
+
+    # 2. Missing PDF output -> Exit 6 & zero_silent_drops is False
+    r_missing_pdf = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(tmp_path / "does_not_exist.pdf")],
+        env_extra=env,
+    )
+    assert r_missing_pdf.returncode == 6
+    rec_missing_pdf = json.loads(r_missing_pdf.stdout)
+    validate_against_schema(rec_missing_pdf, "VerificationReceipt")
+    assert rec_missing_pdf["status"] == "FAIL"
+    assert rec_missing_pdf["zero_silent_drops"] is False
+
+    # 3. Empty (0-byte) PDF output -> Exit 6 & zero_silent_drops is False
+    empty_pdf = tmp_path / "empty_out.pdf"
+    empty_pdf.write_bytes(b"")
+    r_empty_pdf = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(empty_pdf)],
+        env_extra=env,
+    )
+    assert r_empty_pdf.returncode == 6
+    rec_empty_pdf = json.loads(r_empty_pdf.stdout)
+    validate_against_schema(rec_empty_pdf, "VerificationReceipt")
+    assert rec_empty_pdf["status"] == "FAIL"
+    assert rec_empty_pdf["zero_silent_drops"] is False
+
+    # 4. Unreadable/corrupt PDF output -> Exit 6 & zero_silent_drops is False
+    corrupt_pdf = tmp_path / "corrupt_out.pdf"
+    corrupt_pdf.write_bytes(b"NOT_A_VALID_PDF_STREAM")
+    r_corrupt_pdf = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(corrupt_pdf)],
+        env_extra=env,
+    )
+    assert r_corrupt_pdf.returncode == 6
+    rec_corrupt_pdf = json.loads(r_corrupt_pdf.stdout)
+    validate_against_schema(rec_corrupt_pdf, "VerificationReceipt")
+    assert rec_corrupt_pdf["status"] == "FAIL"
+    assert rec_corrupt_pdf["zero_silent_drops"] is False
+
+    # 5. Truncated PDF (1 page instead of 2) in BOTH non-split and --expect-split-2up modes
+    trunc_pdf = tmp_path / "truncated_1p.pdf"
+    with pymupdf.open(str(valid_out_pdf)) as doc:
+        doc.delete_page(1)
+        doc.save(str(trunc_pdf))
+
+    for extra_flags in ([], ["--expect-split-2up"]):
+        r_trunc = _run_cli(
+            ["verify", "--source-pdf", str(src), "--output-pdf", str(trunc_pdf), *extra_flags],
+            env_extra=env,
+        )
+        assert r_trunc.returncode == 6
+        rec_trunc = json.loads(r_trunc.stdout)
+        validate_against_schema(rec_trunc, "VerificationReceipt")
+        assert rec_trunc["status"] == "FAIL"
+        assert rec_trunc["zero_silent_drops"] is False
+
+    # 6. Direct verify_outputs call on an uncached PDF where non-split target_pages has p > page_count_after
+    uncached_clean = make_clean_unicode_pdf(tmp_path / "uncached_clean_2p.pdf")
+    rec_oob = verifier.verify_outputs(
+        source_pdf=uncached_clean,
+        output_pdf=uncached_clean,
+        profile="balanced",
+        target_pages=[1, 2, 3],
+        cache_dir=None,
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_oob, "VerificationReceipt")
+    assert rec_oob["status"] == "FAIL"
+    assert rec_oob["zero_silent_drops"] is False
+    assert any("vượt quá" in err for err in rec_oob["errors"])
+
+    # 7. Missing text deliverable -> Exit 6 & zero_silent_drops is False
+    r_missing_md = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-text", str(tmp_path / "missing.md")],
+        env_extra=env,
+    )
+    assert r_missing_md.returncode == 6
+    rec_missing_md = json.loads(r_missing_md.stdout)
+    validate_against_schema(rec_missing_md, "VerificationReceipt")
+    assert rec_missing_md["status"] == "FAIL"
+    assert rec_missing_md["zero_silent_drops"] is False
+
+    # 8. Empty (0-byte) text deliverable -> Exit 6 & zero_silent_drops is False
+    empty_md = tmp_path / "empty.md"
+    empty_md.write_bytes(b"")
+    r_empty_md = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-text", str(empty_md)],
+        env_extra=env,
+    )
+    assert r_empty_md.returncode == 6
+    rec_empty_md = json.loads(r_empty_md.stdout)
+    validate_against_schema(rec_empty_md, "VerificationReceipt")
+    assert rec_empty_md["status"] == "FAIL"
+    assert rec_empty_md["zero_silent_drops"] is False
+
+    # 9. Unreadable (invalid UTF-8) text deliverable -> Exit 6 & zero_silent_drops is False
+    bad_utf8_md = tmp_path / "bad_utf8.md"
+    bad_utf8_md.write_bytes(b"\xff\xfe\x80\x81")
+    r_bad_md = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-text", str(bad_utf8_md)],
+        env_extra=env,
+    )
+    assert r_bad_md.returncode == 6
+    rec_bad_md = json.loads(r_bad_md.stdout)
+    validate_against_schema(rec_bad_md, "VerificationReceipt")
+    assert rec_bad_md["status"] == "FAIL"
+    assert rec_bad_md["zero_silent_drops"] is False
+

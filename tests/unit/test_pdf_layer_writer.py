@@ -1,0 +1,750 @@
+"""Unit tests for scripts/_pdf_layer_writer.py (T010, extended in T021)."""
+
+from __future__ import annotations
+
+import unicodedata
+from pathlib import Path
+
+import pymupdf
+import pytest
+
+import _cache_store as cs
+import _pdf_layer_writer as writer
+from conftest import make_scanned_pdf
+
+
+def test_resolve_vietnamese_font_path_returns_valid_ttf() -> None:
+    fpath = writer.resolve_vietnamese_font_path()
+    assert Path(fpath).is_file()
+    font = pymupdf.Font(fontfile=fpath)
+    # Must support stacked Vietnamese precomposed glyphs
+    for ch in ("ắ", "ặ", "ể", "ỗ", "ự", "đ", "Đ"):
+        assert font.has_glyph(ord(ch)) > 0
+
+
+def test_word_spaced_invisible_text_no_nbsp_and_no_word_merging(tmp_path: Path) -> None:
+    """Verify R4: word-spaced render_mode=3 with s_min = 0.30*fs avoids arial.ttf \\xa0 CMap bug and word merging."""
+    pdf_path = make_scanned_pdf(
+        tmp_path / "scan_vn.pdf",
+        page_texts=[["Giáo trình về Giải tích tiếng Việt"]],
+    )
+    out_path = tmp_path / "scan_vn_ocr.pdf"
+    src_sha = cs.sha256_file(pdf_path)
+
+    # Deliberately tight bbox to exercise linear scaling with s_min = 0.30 * fs
+    page_entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": [72.0, 80.0, 290.0, 96.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "Giáo trình về Giải tích tiếng Việt có dấu ắ ặ ể ỗ ự đ",
+                    "confidence": 0.98,
+                    "column_index": 0,
+                },
+                {
+                    "bbox_pt": [72.0, 110.0, 350.0, 126.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "Nghiên cứu phương pháp tối ưu hóa trên tập dữ liệu thực tế",
+                    "confidence": 0.96,
+                    "column_index": 0,
+                },
+            ],
+            "mean_confidence": 0.97,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    res = writer.write_searchable_pdf(pdf_path, out_path, page_entries)
+    assert out_path.is_file()
+    assert cs.sha256_file(pdf_path) == src_sha  # Non-destructive
+    assert res["page_count_before"] == 1
+    assert res["page_count_after"] == 1
+    assert res["geometry_mode"] == "preserve"
+
+    with pymupdf.open(str(out_path)) as doc:
+        page = doc[0]
+        extracted = page.get_text("text")
+        assert "\u00a0" not in extracted  # Zero NBSP CMap corruption
+        assert unicodedata.is_normalized("NFC", extracted)
+        assert "về Giải tích" in extracted  # Zero word merging ("vềGiải")
+        assert "ắ ặ ể ỗ ự đ" in extracted
+        assert len(page.search_for("Giải tích")) >= 1
+        assert len(page.search_for("tiếng Việt")) >= 1
+        # Original raster image still intact
+        assert len(page.get_images(full=True)) >= 1
+
+
+def test_rotated_quad_line_placement_preserves_extractable_text(tmp_path: Path) -> None:
+    pdf_path = make_scanned_pdf(tmp_path / "tilted.pdf", page_texts=[["Dòng chữ nghiêng"]])
+    out_path = tmp_path / "tilted_ocr.pdf"
+    src_sha = cs.sha256_file(pdf_path)
+
+    page_entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": [100.0, 200.0, 380.0, 218.0],
+                    "quad_pt": [[100.0, 200.0], [380.0, 212.0], [379.0, 228.0], [99.0, 216.0]],
+                    "angle_deg": 4.5,
+                    "text_nfc": "Văn bản nghiêng nhẹ vẫn tìm kiếm chuẩn",
+                    "confidence": 0.94,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.94,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    writer.write_searchable_pdf(pdf_path, out_path, page_entries)
+    with pymupdf.open(str(out_path)) as doc:
+        text = doc[0].get_text("text")
+        assert "\u00a0" not in text
+        assert unicodedata.is_normalized("NFC", text)
+        assert "Văn bản nghiêng nhẹ" in text
+
+
+def test_corrupt_prior_ocr_fill_false_preserves_raster_pixels_and_cleans_text(tmp_path: Path) -> None:
+    """Verify R4 & US3: fill=False redaction removes broken OCR text while keeping raster RGB pixels intact."""
+    from conftest import make_corrupt_ocr_pdf
+
+    pdf_path = make_corrupt_ocr_pdf(tmp_path / "corrupt_stamp.pdf")
+    out_path = tmp_path / "corrupt_stamp_ocr.pdf"
+    src_sha = cs.sha256_file(pdf_path)
+
+    # Sample red stamp center pixel (460, 100) in source PDF at 72 DPI
+    with pymupdf.open(str(pdf_path)) as src_doc:
+        pix_before = src_doc[0].get_pixmap(dpi=72, alpha=False)
+        r_before, g_before, b_before = pix_before.pixel(460, 100)
+        assert r_before > 180 and g_before < 80 and b_before < 80
+
+    page_entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "corrupt_prior_ocr",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": [72.0, 80.0, 420.0, 96.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "CHƯƠNG 3: KIỂM ĐỊNH CHẤT LƯỢNG SẠCH",
+                    "confidence": 0.96,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    writer.write_searchable_pdf(pdf_path, out_path, page_entries)
+
+    with pymupdf.open(str(out_path)) as out_doc:
+        page = out_doc[0]
+        pix_after = page.get_pixmap(dpi=72, alpha=False)
+        r_after, g_after, b_after = pix_after.pixel(460, 100)
+        # Critical fill=False assertion: red raster stamp MUST NOT be whited out!
+        assert abs(r_after - r_before) <= 10
+        assert abs(g_after - g_before) <= 10
+        assert abs(b_after - b_before) <= 10
+        assert r_after > 180 and g_after < 80
+
+        extracted = page.get_text("text")
+        assert "\ufffd" not in extracted
+        assert "a'b1c" not in extracted
+        assert "CHƯƠNG 3: KIỂM ĐỊNH CHẤT LƯỢNG SẠCH" in extracted
+
+
+def test_clean_unicode_untouched_and_legacy_vn_transcoded_in_pdf(tmp_path: Path) -> None:
+    import _vn_text as vn
+    from conftest import make_clean_unicode_pdf, make_legacy_vn_pdf
+
+    clean_pdf = make_clean_unicode_pdf(tmp_path / "clean.pdf")
+    clean_out = tmp_path / "clean_ocr.pdf"
+    clean_sha = cs.sha256_file(clean_pdf)
+    with pymupdf.open(str(clean_pdf)) as d:
+        orig_text_p1 = d[0].get_text("text")
+        orig_fonts_p1 = d[0].get_fonts(full=True)
+
+    clean_entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": clean_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "clean_unicode",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [],
+            "mean_confidence": 1.0,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+    writer.write_searchable_pdf(clean_pdf, clean_out, clean_entries, target_pages=[1])
+    with pymupdf.open(str(clean_out)) as d:
+        assert d[0].get_text("text") == orig_text_p1
+        assert len(d[0].get_fonts(full=True)) == len(orig_fonts_p1)
+
+    # Legacy TCVN3 replacement yields clean searchable & visually readable Unicode NFC text
+    tcvn_pdf = make_legacy_vn_pdf(tmp_path / "tcvn3.pdf", encoding="TCVN3", num_pages=1)
+    tcvn_out = tmp_path / "tcvn3_ocr.pdf"
+    tcvn_sha = cs.sha256_file(tcvn_pdf)
+    with pymupdf.open(str(tcvn_pdf)) as d:
+        decoded_lines, _ = vn.extract_page_lines_decoded(d[0])
+
+    legacy_entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": tcvn_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "legacy_vn",
+            "legacy_encoding": "TCVN3",
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": decoded_lines,
+            "mean_confidence": 1.0,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+    writer.write_searchable_pdf(tcvn_pdf, tcvn_out, legacy_entries)
+    with pymupdf.open(str(tcvn_out)) as d:
+        txt = d[0].get_text("text")
+        assert unicodedata.is_normalized("NFC", txt)
+        assert "Báo cáo tổng hợp" in txt
+        assert "đánh giá" in txt
+        # Born-digital legacy replacement must remain visually readable (non-white ink present)
+        pix = d[0].get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+        assert any(b < 200 for b in pix.samples)
+
+
+def test_t040_split_2up_preserves_visual_readability_on_portrait_legacy_vn_page(
+    tmp_path: Path,
+) -> None:
+    """T040: Non-spread portrait legacy_vn pages inside --split-2up MUST use _write_mode_text_to_page
+    so born-digital legacy pages remain visually readable (render_mode=0) AND NFC-searchable.
+    """
+    import _vn_text as vn
+    from conftest import make_2up_spread_pdf, make_legacy_vn_pdf
+
+    # Build a 2-page PDF: Page 1 = portrait born-digital TCVN3 legacy_vn, Page 2 = landscape 2-up scanned spread
+    p_legacy = make_legacy_vn_pdf(tmp_path / "portrait_tcvn3.pdf", encoding="TCVN3", num_pages=1)
+    p_spread = make_2up_spread_pdf(tmp_path / "spread_1.pdf", num_spreads=1, as_scanned=True)
+    combined = tmp_path / "mixed_portrait_legacy_and_spread.pdf"
+    out_pdf = tmp_path / "mixed_split_ocr.pdf"
+
+    with pymupdf.open() as merged:
+        with pymupdf.open(str(p_legacy)) as d1:
+            merged.insert_pdf(d1)
+        with pymupdf.open(str(p_spread)) as d2:
+            merged.insert_pdf(d2)
+        merged.save(str(combined), garbage=4, deflate=True)
+
+    src_sha = cs.sha256_file(combined)
+    with pymupdf.open(str(combined)) as d:
+        decoded_lines, _ = vn.extract_page_lines_decoded(d[0])
+
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "legacy_vn",
+            "legacy_encoding": "TCVN3",
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": decoded_lines,
+            "mean_confidence": 1.0,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
+        2: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 2,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 842.0,
+            "height_pt": 595.0,
+            "rotation_deg": 0,
+            "is_2up_spread": True,
+            "lines": [
+                {
+                    "bbox_pt": [70.0, 100.0, 260.0, 118.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "TRANG TRÁI TIẾNG VIỆT",
+                    "confidence": 0.96,
+                    "column_index": 1,
+                },
+                {
+                    "bbox_pt": [470.0, 100.0, 660.0, 118.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "TRANG PHẢI TIẾNG VIỆT",
+                    "confidence": 0.96,
+                    "column_index": 2,
+                },
+            ],
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
+    }
+
+    res = writer.write_searchable_pdf(combined, out_pdf, entries, split_2up=True)
+    assert res["geometry_mode"] == "split_2up"
+    assert res["page_count_before"] == 2
+    assert res["page_count_after"] == 3  # 1 portrait + 2 split halves
+
+    with pymupdf.open(str(out_pdf)) as out_doc:
+        assert out_doc.page_count == 3
+        p0 = out_doc[0]
+        txt = p0.get_text("text")
+        assert "\u00a0" not in txt
+        assert unicodedata.is_normalized("NFC", txt)
+        assert "Báo cáo tổng hợp" in txt
+        assert "đánh giá" in txt
+        # Visual readability check: portrait legacy_vn page MUST render visible black ink (not blank white!)
+        pix = p0.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+        dark_pixels = sum(1 for b in pix.samples if b < 200)
+        assert dark_pixels > 100, f"Expected visible text ink on portrait legacy_vn page, got {dark_pixels} dark pixels"
+        assert "TRANG TRÁI TIẾNG VIỆT" in out_doc[1].get_text("text")
+        assert "TRANG PHẢI TIẾNG VIỆT" in out_doc[2].get_text("text")
+
+
+def _make_tilted_quad_and_bbox(
+    cx: float,
+    cy: float,
+    length_pt: float,
+    height_pt: float,
+    angle_deg: float,
+) -> tuple[list[list[float]], list[float]]:
+    """Construct exact reading-order [tl, tr, br, bl] quad & axis-aligned bbox for CCW-positive angle_deg."""
+    import math
+
+    rad = math.radians(angle_deg)
+    ux, uy = math.cos(rad), -math.sin(rad)
+    vx, vy = math.sin(rad), math.cos(rad)
+    tl = [round(cx - 0.5 * length_pt * ux - 0.5 * height_pt * vx, 2), round(cy - 0.5 * length_pt * uy - 0.5 * height_pt * vy, 2)]
+    tr = [round(cx + 0.5 * length_pt * ux - 0.5 * height_pt * vx, 2), round(cy + 0.5 * length_pt * uy - 0.5 * height_pt * vy, 2)]
+    br = [round(cx + 0.5 * length_pt * ux + 0.5 * height_pt * vx, 2), round(cy + 0.5 * length_pt * uy + 0.5 * height_pt * vy, 2)]
+    bl = [round(cx - 0.5 * length_pt * ux + 0.5 * height_pt * vx, 2), round(cy - 0.5 * length_pt * uy + 0.5 * height_pt * vy, 2)]
+    quad = [tl, tr, br, bl]
+    xs = [p[0] for p in quad]
+    ys = [p[1] for p in quad]
+    bbox = [round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)]
+    return quad, bbox
+
+
+def _make_tilted_bar_scanned_pdf(
+    path: Path,
+    quads: list[list[list[float]]],
+    *,
+    width: float = 595.0,
+    height: float = 842.0,
+    dpi: int = 150,
+) -> Path:
+    """Create a rasterized scanned PDF displaying solid dark tilted quads at exact PDF coordinates."""
+    tmp_vec = pymupdf.open()
+    vp = tmp_vec.new_page(width=width, height=height)
+    for q in quads:
+        tl, tr, br, bl = (pymupdf.Point(p[0], p[1]) for p in q)
+        vp.draw_quad(pymupdf.Quad(tl, tr, bl, br), color=(0.05, 0.05, 0.05), fill=(0.05, 0.05, 0.05))
+    pix = vp.get_pixmap(dpi=dpi, alpha=False)
+    tmp_vec.close()
+
+    scan_doc = pymupdf.open()
+    sp = scan_doc.new_page(width=width, height=height)
+    sp.insert_image(sp.rect, stream=pix.tobytes("png"))
+    scan_doc.save(str(path), garbage=4, deflate=True)
+    scan_doc.close()
+    return path
+
+
+@pytest.mark.parametrize("angle_deg", [-5.0, 5.0])
+@pytest.mark.parametrize("include_quad", [True, False])
+def test_t044_moderately_skewed_cw_and_ccw_lines_overlap_visible_quads(
+    tmp_path: Path,
+    angle_deg: float,
+    include_quad: bool,
+) -> None:
+    """T044 (FR-005): Moderately skewed ~5° CW (-5.0) and ~5° CCW (+5.0) lines MUST place invisible
+    Unicode NFC words tightly overlapping their visible tilted quad, both with and without quad_pt.
+    """
+    import math
+
+    cx, cy, length_pt, height_pt = 300.0, 320.0, 300.0, 16.0
+    quad, bbox = _make_tilted_quad_and_bbox(cx, cy, length_pt, height_pt, angle_deg)
+    tag = f"{'ccw' if angle_deg > 0 else 'cw'}_{'quad' if include_quad else 'bbox'}"
+    src_pdf = _make_tilted_bar_scanned_pdf(tmp_path / f"skew_{tag}.pdf", [quad], dpi=100)
+    out_pdf = tmp_path / f"skew_{tag}_ocr.pdf"
+    src_sha = cs.sha256_file(src_pdf)
+
+    text_line = "Giáo trình tiếng Việt chuẩn xác"
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": bbox,
+                    "quad_pt": quad if include_quad else None,
+                    "angle_deg": angle_deg,
+                    "text_nfc": text_line,
+                    "confidence": 0.96,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    writer.write_searchable_pdf(src_pdf, out_pdf, entries)
+
+    rad = math.radians(angle_deg)
+    ux, uy = math.cos(rad), -math.sin(rad)
+    vx, vy = math.sin(rad), math.cos(rad)
+
+    with pymupdf.open(str(out_pdf)) as doc:
+        page = doc[0]
+        full_text = page.get_text("text")
+        assert "\u00a0" not in full_text
+        assert unicodedata.is_normalized("NFC", full_text)
+
+        words = sorted(page.get_text("words"), key=lambda w: w[0])
+        assert [w[4] for w in words] == text_line.split()
+
+        # Verify slope direction matches CW (down-right, dy > 0) vs CCW (up-right, dy < 0)
+        first_cy = (words[0][1] + words[0][3]) * 0.5
+        last_cy = (words[-1][1] + words[-1][3]) * 0.5
+        if angle_deg < 0.0:
+            assert last_cy - first_cy > 14.0, f"Expected CW down-right slope, got dy={last_cy - first_cy:.2f}"
+        else:
+            assert first_cy - last_cy > 14.0, f"Expected CCW up-right slope, got dy={last_cy - first_cy:.2f}"
+
+        # Every extracted word center MUST sit tightly inside the visible tilted quad strip
+        for wx0, wy0, wx1, wy1, token, *_ in words:
+            wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
+            along = (wcx - cx) * ux + (wcy - cy) * uy
+            perp = abs((wcx - cx) * vx + (wcy - cy) * vy)
+            assert abs(along) <= (length_pt * 0.5) + 4.0, f"Word {token!r} escaped along axis: {along:.2f}"
+            assert perp <= 3.0, f"Word {token!r} drifted off tilted baseline by {perp:.2f}pt (angle={angle_deg})"
+
+
+@pytest.mark.parametrize("angle_deg", [-5.0, 5.0])
+@pytest.mark.parametrize("include_quad", [True, False])
+def test_t045_deskew_nonzero_cw_and_ccw_aligns_ink_and_extracted_words(
+    tmp_path: Path,
+    angle_deg: float,
+    include_quad: bool,
+) -> None:
+    """T045 (FR-006): --deskew on a nonzero-skew (-5.0° CW and +5.0° CCW) page MUST straighten the
+    visible raster ink horizontally around page center with 1:1 scale/offset AND place extracted
+    Unicode NFC words directly on top of the straightened ink (with or without quad_pt).
+    """
+    cx_line, cy_line, length_pt, height_pt = 295.0, 240.0, 320.0, 18.0
+    quad, bbox = _make_tilted_quad_and_bbox(cx_line, cy_line, length_pt, height_pt, angle_deg)
+    tag = f"{'cw5' if angle_deg < 0 else 'ccw5'}_{'quad' if include_quad else 'bbox'}"
+    src_pdf = _make_tilted_bar_scanned_pdf(tmp_path / f"deskew_{tag}.pdf", [quad], dpi=150)
+    out_pdf = tmp_path / f"deskew_{tag}_ocr.pdf"
+    src_sha = cs.sha256_file(src_pdf)
+
+    text_line = "Tài liệu tiếng Việt đã căn thẳng"
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": bbox,
+                    "quad_pt": quad if include_quad else None,
+                    "angle_deg": angle_deg,
+                    "text_nfc": text_line,
+                    "confidence": 0.97,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.97,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    res = writer.write_searchable_pdf(src_pdf, out_pdf, entries, deskew=True)
+    assert res["geometry_mode"] == "deskew"
+    assert res["page_count_before"] == 1
+    assert res["page_count_after"] == 1
+
+    # Compute exact expected straightened bbox from centered rotation Matrix(angle_deg)
+    page_cx, page_cy = 595.0 * 0.5, 842.0 * 0.5
+    m_rot = (
+        pymupdf.Matrix(1, 0, 0, 1, -page_cx, -page_cy)
+        * pymupdf.Matrix(angle_deg)
+        * pymupdf.Matrix(1, 0, 0, 1, page_cx, page_cy)
+    )
+    exp_pts = [pymupdf.Point(p[0], p[1]) * m_rot for p in quad]
+    exp_x0 = min(p.x for p in exp_pts)
+    exp_y0 = min(p.y for p in exp_pts)
+    exp_x1 = max(p.x for p in exp_pts)
+    exp_y1 = max(p.y for p in exp_pts)
+    exp_cy = (exp_y0 + exp_y1) * 0.5
+
+    with pymupdf.open(str(out_pdf)) as doc:
+        page = doc[0]
+        assert abs(page.rect.width - 595.0) < 0.5
+        assert abs(page.rect.height - 842.0) < 0.5
+
+        # 1. Measure straightened raster ink at 72 DPI (1 px == 1 pt)
+        pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+        samples = pix.samples
+        pw = pix.width
+        dark_xs: list[int] = []
+        dark_ys: list[int] = []
+        left_ys: list[int] = []
+        right_ys: list[int] = []
+        left_band_max = exp_x0 + 90.0
+        right_band_min = exp_x1 - 90.0
+        for y in range(pix.height):
+            row_off = y * pw
+            for x in range(pw):
+                if samples[row_off + x] < 128:
+                    dark_xs.append(x)
+                    dark_ys.append(y)
+                    if x <= left_band_max:
+                        left_ys.append(y)
+                    if x >= right_band_min:
+                        right_ys.append(y)
+
+        assert dark_xs and left_ys and right_ys, "Expected visible straightened dark ink band"
+        ink_x0, ink_x1 = min(dark_xs), max(dark_xs)
+        ink_y0, ink_y1 = min(dark_ys), max(dark_ys)
+        left_mean_y = sum(left_ys) / len(left_ys)
+        right_mean_y = sum(right_ys) / len(right_ys)
+
+        # Ink MUST be horizontal (previously tilted by ~28pt end-to-end!)
+        assert abs(right_mean_y - left_mean_y) <= 1.5, (
+            f"Deskewed ink is still tilted: left_y={left_mean_y:.2f}, right_y={right_mean_y:.2f}"
+        )
+        # Ink MUST match 1:1 centered rotation bbox (zero scale drift / zero offset shift)
+        assert abs(ink_x0 - exp_x0) <= 2.5
+        assert abs(ink_x1 - exp_x1) <= 2.5
+        assert abs(ink_y0 - exp_y0) <= 2.5
+        assert abs(ink_y1 - exp_y1) <= 2.5
+
+        # 2. Extracted Unicode NFC words MUST be horizontal and directly overlap the straightened ink
+        txt = page.get_text("text")
+        assert "\u00a0" not in txt
+        assert unicodedata.is_normalized("NFC", txt)
+
+        words = sorted(page.get_text("words"), key=lambda w: w[0])
+        assert [w[4] for w in words] == text_line.split()
+        first_w_cy = (words[0][1] + words[0][3]) * 0.5
+        last_w_cy = (words[-1][1] + words[-1][3]) * 0.5
+        assert abs(last_w_cy - first_w_cy) <= 1.5
+
+        for wx0, wy0, wx1, wy1, token, *_ in words:
+            wcx = (wx0 + wx1) * 0.5
+            wcy = (wy0 + wy1) * 0.5
+            assert exp_x0 - 3.0 <= wcx <= exp_x1 + 3.0, f"Word {token!r} x-center {wcx:.2f} outside ink [{exp_x0:.2f}, {exp_x1:.2f}]"
+            assert abs(wcy - exp_cy) <= 3.0, f"Word {token!r} y-center {wcy:.2f} drifted from ink y={exp_cy:.2f}"
+
+
+def test_t047_split_2up_skewed_quad_aligns_words_on_both_left_and_right_pages(
+    tmp_path: Path,
+) -> None:
+    """T047 (FR-006): --split-2up on a skewed (angle_deg=-5.0, non-null quad_pt) 2-up spread MUST
+    rigidly translate right-half quad_pt vertices by (-half_w, 0.0) so both left and right split
+    pages extract aligned Unicode NFC words overlapping their respective visible tilted quads.
+    """
+    import copy
+    import math
+
+    spread_w, spread_h = 842.0, 595.0
+    half_w = spread_w * 0.5
+    angle_deg = -5.0
+    length_pt, height_pt = 260.0, 16.0
+
+    cx_left, cy_left = 210.0, 220.0
+    cx_right_spread, cy_right = half_w + 210.0, 310.0
+    left_quad, left_bbox = _make_tilted_quad_and_bbox(cx_left, cy_left, length_pt, height_pt, angle_deg)
+    right_quad, right_bbox = _make_tilted_quad_and_bbox(
+        cx_right_spread, cy_right, length_pt, height_pt, angle_deg
+    )
+
+    src_pdf = _make_tilted_bar_scanned_pdf(
+        tmp_path / "skew_2up_spread.pdf",
+        [left_quad, right_quad],
+        width=spread_w,
+        height=spread_h,
+        dpi=120,
+    )
+    out_pdf = tmp_path / "skew_2up_spread_split_ocr.pdf"
+    src_sha = cs.sha256_file(src_pdf)
+
+    left_text = "Trang trái nghiêng chuẩn tiếng Việt"
+    right_text = "Trang phải nghiêng giữ chuẩn dấu ắ ự"
+    right_quad_snapshot = copy.deepcopy(right_quad)
+
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": spread_w,
+            "height_pt": spread_h,
+            "rotation_deg": 0,
+            "is_2up_spread": True,
+            "lines": [
+                {
+                    "bbox_pt": left_bbox,
+                    "quad_pt": left_quad,
+                    "angle_deg": angle_deg,
+                    "text_nfc": left_text,
+                    "confidence": 0.96,
+                    "column_index": 1,
+                },
+                {
+                    "bbox_pt": right_bbox,
+                    "quad_pt": right_quad,
+                    "angle_deg": angle_deg,
+                    "text_nfc": right_text,
+                    "confidence": 0.96,
+                    "column_index": 2,
+                },
+            ],
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    res = writer.write_searchable_pdf(src_pdf, out_pdf, entries, split_2up=True)
+    assert res["geometry_mode"] == "split_2up"
+    assert res["page_count_before"] == 1
+    assert res["page_count_after"] == 2
+    # Must not mutate caller's original quad_pt in place
+    assert entries[1]["lines"][1]["quad_pt"] == right_quad_snapshot
+
+    rad = math.radians(angle_deg)
+    ux, uy = math.cos(rad), -math.sin(rad)
+    vx, vy = math.sin(rad), math.cos(rad)
+
+    expected_pages = [
+        (0, left_text, cx_left, cy_left, "left"),
+        (1, right_text, cx_right_spread - half_w, cy_right, "right"),
+    ]
+    with pymupdf.open(str(out_pdf)) as doc:
+        assert doc.page_count == 2
+        for p_idx, expected_text, exp_cx, exp_cy, side in expected_pages:
+            page = doc[p_idx]
+            assert abs(page.rect.width - half_w) < 0.5
+            assert abs(page.rect.height - spread_h) < 0.5
+
+            full_text = page.get_text("text")
+            assert "\u00a0" not in full_text
+            assert unicodedata.is_normalized("NFC", full_text)
+
+            words = sorted(page.get_text("words"), key=lambda w: w[0])
+            assert [w[4] for w in words] == expected_text.split(), (
+                f"{side} split page extracted unexpected words: {words!r}"
+            )
+
+            # Confirm CW (-5.0°) down-right slope preserved on both halves
+            first_cy = (words[0][1] + words[0][3]) * 0.5
+            last_cy = (words[-1][1] + words[-1][3]) * 0.5
+            assert last_cy - first_cy > 10.0, (
+                f"{side} split page lost CW slope: dy={last_cy - first_cy:.2f}"
+            )
+
+            # Confirm every extracted word lies inside split page bounds & overlaps visible tilted bar
+            for wx0, wy0, wx1, wy1, token, *_ in words:
+                assert 0.0 <= wx0 and wx1 <= half_w, (
+                    f"{side} word {token!r} escaped split page width [0, {half_w}]: [{wx0:.2f}, {wx1:.2f}]"
+                )
+                wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
+                along = (wcx - exp_cx) * ux + (wcy - exp_cy) * uy
+                perp = abs((wcx - exp_cx) * vx + (wcy - exp_cy) * vy)
+                assert abs(along) <= (length_pt * 0.5) + 4.0, (
+                    f"{side} word {token!r} escaped along axis: {along:.2f}"
+                )
+                assert perp <= 3.0, (
+                    f"{side} word {token!r} drifted off tilted baseline by {perp:.2f}pt"
+                )
+
