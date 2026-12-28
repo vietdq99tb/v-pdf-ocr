@@ -334,27 +334,37 @@ def score_mojibake(text: str) -> float:
     return round(min(1.0, max(char_ratio, token_ratio * 0.85)), 4)
 
 
-def page_full_image_coverage(page: pymupdf.Page) -> float:
-    """Compute largest single-image area ratio relative to page area."""
-    page_area = abs(page.rect.width * page.rect.height)
+def _page_dominant_image_info(page: pymupdf.Page) -> tuple[float, pymupdf.Rect | None]:
+    """Return (largest_single_image_coverage, dominant_clipped_rect_or_none)."""
+    page_rect = pymupdf.Rect(page.rect)
+    page_area = abs(page_rect.width * page_rect.height)
     if page_area <= 0:
-        return 0.0
+        return 0.0, None
     max_cov = 0.0
+    dom_rect: pymupdf.Rect | None = None
     try:
         img_infos = page.get_image_info(xrefs=False)
     except Exception:
-        return 0.0
+        return 0.0, None
     for info in img_infos:
         bbox = info.get("bbox")
         if not bbox:
             continue
-        rect = pymupdf.Rect(bbox) & page.rect
-        if rect.is_empty:
+        raw_rect = pymupdf.Rect(bbox)
+        clipped = raw_rect & page_rect
+        if clipped.is_empty:
             continue
-        cov = abs(rect.width * rect.height) / page_area
+        cov = abs(clipped.width * clipped.height) / page_area
         if cov > max_cov:
             max_cov = cov
-    return min(1.0, max_cov)
+            dom_rect = clipped
+    return min(1.0, max_cov), dom_rect
+
+
+def page_full_image_coverage(page: pymupdf.Page) -> float:
+    """Compute largest single-image area ratio relative to page area."""
+    cov, _dom = _page_dominant_image_info(page)
+    return cov
 
 
 def _page_missing_tounicode_identity_count(page: pymupdf.Page) -> int:
@@ -403,7 +413,7 @@ def extract_page_lines_decoded(page: pymupdf.Page) -> tuple[list[dict[str, Any]]
     """Extract per-line Unicode NFC text and bounding boxes, decoding TCVN3/VNI-Windows per span."""
     legacy_counts: dict[str, int] = {}
     lines: list[dict[str, Any]] = []
-    text_dict = page.get_text("dict")
+    text_dict = page.get_text("dict", clip=pymupdf.INFINITE_RECT())
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
@@ -441,21 +451,62 @@ def extract_page_lines_decoded(page: pymupdf.Page) -> tuple[list[dict[str, Any]]
     return lines, legacy_counts
 
 
-def classify_page_text_health(page: pymupdf.Page) -> tuple[str, str | None, dict[str, Any]]:
-    """Classify a single PDF page into one of 5 deterministic routing states:
-    clean_unicode | legacy_vn | scanned_image | corrupt_prior_ocr | blank.
-    """
+def _compute_page_geometry_metrics(
+    page_rect: pymupdf.Rect,
+    dom_img_rect: pymupdf.Rect | None,
+    img_cov: float,
+    lines: list[dict[str, Any]],
+) -> tuple[int, float, bool]:
+    """Compute (out_of_bounds_lines, max_overflow_pt, geometry_anomaly) for prior-OCR pages."""
+    if not lines:
+        return 0, 0.0, False
+
+    ref_rects: list[pymupdf.Rect] = [pymupdf.Rect(page_rect)]
+    if img_cov >= 0.85 and dom_img_rect is not None and not dom_img_rect.is_empty:
+        ref_rects.append(dom_img_rect)
+
+    out_of_bounds_lines = 0
+    max_overflow_pt = 0.0
+    for ln in lines:
+        bbox = ln.get("bbox_pt")
+        if not bbox or len(bbox) != 4:
+            continue
+        bx0, by0, bx1, by1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        line_ov = 0.0
+        for r in ref_rects:
+            ov = max(0.0, r.x0 - bx0, r.y0 - by0, bx1 - r.x1, by1 - r.y1)
+            if ov > line_ov:
+                line_ov = ov
+        if line_ov > max_overflow_pt:
+            max_overflow_pt = line_ov
+        if line_ov > 6.0:
+            out_of_bounds_lines += 1
+
+    oob_ratio = out_of_bounds_lines / max(1, len(lines))
+    geometry_anomaly = bool(
+        img_cov >= 0.85 and (max_overflow_pt > 12.0 or oob_ratio >= 0.10)
+    )
+    return out_of_bounds_lines, round(max_overflow_pt, 2), geometry_anomaly
+
+
+def classify_page_text_health_with_lines(
+    page: pymupdf.Page,
+) -> tuple[str, str | None, dict[str, Any], list[dict[str, Any]]]:
+    """Single-pass page classifier returning (mode, legacy_enc, metrics, decoded_lines)."""
     lines, legacy_counts = extract_page_lines_decoded(page)
     combined = "\n".join(line["text_nfc"] for line in lines)
     non_ws_chars = len(re.sub(r"\s+", "", combined))
     mojibake = score_mojibake(combined)
     exotic = score_exotic_script(combined)
-    img_cov = page_full_image_coverage(page)
+    img_cov, dom_img_rect = _page_dominant_image_info(page)
     try:
         img_count = len(page.get_images(full=False))
     except Exception:
         img_count = 0
     missing_tounicode = _page_missing_tounicode_identity_count(page)
+    oob_lines, max_overflow_pt, geometry_anomaly = _compute_page_geometry_metrics(
+        page.rect, dom_img_rect, img_cov, lines
+    )
 
     metrics: dict[str, Any] = {
         "char_count": non_ws_chars,
@@ -465,27 +516,31 @@ def classify_page_text_health(page: pymupdf.Page) -> tuple[str, str | None, dict
         "full_image_coverage": round(img_cov, 4),
         "image_count": img_count,
         "missing_tounicode_fonts": missing_tounicode,
+        "out_of_bounds_lines": oob_lines,
+        "max_overflow_pt": max_overflow_pt,
+        "geometry_anomaly": geometry_anomaly,
     }
 
     if legacy_counts and non_ws_chars >= 5:
         dominant_enc = max(legacy_counts.items(), key=lambda kv: kv[1])[0]
-        return "legacy_vn", dominant_enc, metrics
+        return "legacy_vn", dominant_enc, metrics, lines
 
     if non_ws_chars >= 6 and (
         mojibake >= 0.25
         or (img_cov >= 0.65 and mojibake >= 0.12)
         or (missing_tounicode > 0 and exotic > 0.15)
+        or geometry_anomaly
     ):
-        return "corrupt_prior_ocr", None, metrics
+        return "corrupt_prior_ocr", None, metrics, lines
 
     if non_ws_chars >= 10 or (non_ws_chars >= 3 and img_cov < 0.5):
-        return "clean_unicode", None, metrics
+        return "clean_unicode", None, metrics, lines
 
     # Low/no text: distinguish blank vs scanned image
     if img_count > 0 or img_cov >= 0.05:
         if _page_has_visible_ink(page):
-            return "scanned_image", None, metrics
-        return "blank", None, metrics
+            return "scanned_image", None, metrics, lines
+        return "blank", None, metrics, lines
 
     try:
         has_drawings = len(page.get_drawings()) > 0
@@ -493,6 +548,14 @@ def classify_page_text_health(page: pymupdf.Page) -> tuple[str, str | None, dict
         has_drawings = False
 
     if has_drawings and _page_has_visible_ink(page):
-        return "scanned_image", None, metrics
+        return "scanned_image", None, metrics, lines
 
-    return "blank", None, metrics
+    return "blank", None, metrics, lines
+
+
+def classify_page_text_health(page: pymupdf.Page) -> tuple[str, str | None, dict[str, Any]]:
+    """Classify a single PDF page into one of 5 deterministic routing states:
+    clean_unicode | legacy_vn | scanned_image | corrupt_prior_ocr | blank.
+    """
+    mode, legacy_enc, metrics, _lines = classify_page_text_health_with_lines(page)
+    return mode, legacy_enc, metrics

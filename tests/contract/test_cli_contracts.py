@@ -1078,3 +1078,303 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
     assert rec_bad_md["status"] == "FAIL"
     assert rec_bad_md["zero_silent_drops"] is False
 
+
+def test_us1_invalid_explicit_vpdf_font_path_aborts_early_exit_2(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T007 (FR-003): Explicit VPDF_FONT_PATH failing existence, glyph coverage, or NFC/semicolon
+    round-trip self-test MUST abort early with Exit Code 2 (INVALID_FONT CliErrorEnvelope) before
+    writing any output PDF.
+    """
+    src = make_scanned_pdf(tmp_path / "font_check.pdf", page_texts=[["Nội dung mẫu; kiểm tra."]], dpi=72)
+    out_pdf = tmp_path / "font_check_ocr.pdf"
+    base_env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # Case 1: Explicit non-existent VPDF_FONT_PATH -> Exit 2 INVALID_FONT
+    env_missing = {**base_env, "VPDF_FONT_PATH": str(tmp_path / "does_not_exist.ttf")}
+    r_miss = _run_cli(["run", "--pdf", str(src), "--format", "pdf", "--out-pdf", str(out_pdf)], env_extra=env_missing)
+    assert r_miss.returncode == 2, f"expected 2, got {r_miss.returncode}: {r_miss.stdout}"
+    err_miss = json.loads(r_miss.stdout)
+    validate_against_schema(err_miss, "CliErrorEnvelope")
+    assert err_miss["error_code"] == "INVALID_FONT"
+    assert not out_pdf.exists()
+
+    # Case 2: On Windows, explicit arial.ttf (if failing U+003B -> U+037E self-test) -> Exit 2 INVALID_FONT
+    if sys.platform == "win32":
+        import _pdf_layer_writer as writer
+
+        arial_path = Path(r"C:\Windows\Fonts\arial.ttf")
+        if arial_path.is_file():
+            ok_arial, _ = writer._font_passes_nfc_cmap_self_test(str(arial_path))
+            if not ok_arial:
+                env_bad = {**base_env, "VPDF_FONT_PATH": str(arial_path)}
+                r_bad = _run_cli(
+                    ["run", "--pdf", str(src), "--format", "pdf", "--out-pdf", str(out_pdf)],
+                    env_extra=env_bad,
+                )
+                assert r_bad.returncode == 2, f"expected 2, got {r_bad.returncode}: {r_bad.stdout}"
+                err_bad = json.loads(r_bad.stdout)
+                validate_against_schema(err_bad, "CliErrorEnvelope")
+                assert err_bad["error_code"] == "INVALID_FONT"
+                assert not out_pdf.exists()
+
+
+def test_us2_force_ocr_probe_run_cache_invalidation_and_safety_gates(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T013 (FR-006): Verify probe --force-ocr and run --force-ocr:
+    - Set ProbeReport.force_ocr == True
+    - Route clean_unicode and legacy_vn pages to corrupt_prior_ocr while preserving blank
+    - Bypass stale clean_unicode/legacy_vn cache entries while preserving scanned_image/corrupt_prior_ocr hits
+    - Enforce /Sig (Exit 4) and >30-page --confirm-heavy (Exit 7) gates
+    """
+    from conftest import make_legacy_vn_pdf, make_signed_pdf
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # Build a 4-page PDF: p1=clean_unicode, p2=legacy_vn(TCVN3), p3=scanned_image, p4=blank
+    p_clean = make_clean_unicode_pdf(tmp_path / "f_clean.pdf", pages_text=[["Trang chữ sạch gốc số một"]])
+    p_legacy = make_legacy_vn_pdf(tmp_path / "f_legacy.pdf", encoding="TCVN3", num_pages=1)
+    p_scan = make_scanned_pdf(tmp_path / "f_scan.pdf", page_texts=[["Trang scan"], []], blank_pages={2}, dpi=72)
+    mixed_pdf = tmp_path / "force_mixed_4p.pdf"
+    with pymupdf.open() as merged:
+        for part in (p_clean, p_legacy, p_scan):
+            with pymupdf.open(str(part)) as d:
+                merged.insert_pdf(d)
+        merged.save(str(mixed_pdf), garbage=4, deflate=True)
+
+    # First normal run populates cache for all 4 pages (clean_unicode, legacy_vn, scanned_image, blank)
+    r_init = _run_cli(["run", "--pdf", str(mixed_pdf), "--format", "pdf"], env_extra=env)
+    assert r_init.returncode == 0, r_init.stderr
+
+    # Probe WITH --force-ocr: stale clean_unicode (p1) & legacy_vn (p2) MUST be uncached OCR targets!
+    # Resumable scanned_image (p3) & blank (p4) MUST remain cached hits!
+    r_pforce = _run_cli(["probe", "--pdf", str(mixed_pdf), "--force-ocr"], env_extra=env)
+    assert r_pforce.returncode == 0, r_pforce.stderr
+    rep_f = json.loads(r_pforce.stdout)
+    validate_against_schema(rep_f, "ProbeReport")
+    assert rep_f["force_ocr"] is True
+    by_page = {p["page_num"]: p for p in rep_f["pages"]}
+    assert by_page[1]["routing_mode"] == "corrupt_prior_ocr" and by_page[1]["cached"] is False
+    assert by_page[2]["routing_mode"] == "corrupt_prior_ocr" and by_page[2]["cached"] is False
+    assert by_page[3]["routing_mode"] == "scanned_image" and by_page[3]["cached"] is True
+    assert by_page[4]["routing_mode"] == "blank" and by_page[4]["cached"] is True
+    assert rep_f["cache_status"]["cached_pages"] == 2
+    assert rep_f["cache_status"]["uncached_ocr_pages"] == 2
+
+    # Run WITH --force-ocr: re-OCRs ONLY p1 & p2 (newly_ocred_pages == 2), reuses p3 & p4 (cached_pages_reused == 2)
+    r_rforce = _run_cli(
+        ["run", "--pdf", str(mixed_pdf), "--format", "pdf", "--force-ocr", "--out-pdf", str(tmp_path / "forced_out.pdf")],
+        env_extra=env,
+    )
+    assert r_rforce.returncode == 0, f"stderr={r_rforce.stderr}\nstdout={r_rforce.stdout}"
+    rec_f = json.loads(r_rforce.stdout)
+    validate_against_schema(rec_f, "VerificationReceipt")
+    assert rec_f["status"] == "PASS"
+    assert rec_f["newly_ocred_pages"] == 2
+    assert rec_f["cached_pages_reused"] == 2
+
+    # Second probe --force-ocr now sees p1 & p2 as resumable corrupt_prior_ocr cache hits!
+    r_pforce2 = _run_cli(["probe", "--pdf", str(mixed_pdf), "--force-ocr"], env_extra=env)
+    assert r_pforce2.returncode == 0
+    rep_f2 = json.loads(r_pforce2.stdout)
+    assert rep_f2["cache_status"]["cached_pages"] == 4
+    assert rep_f2["cache_status"]["uncached_ocr_pages"] == 0
+
+    # /Sig gate MUST stay enforced (Exit 4) under --force-ocr
+    signed_pdf = make_signed_pdf(tmp_path / "signed_force.pdf", layer="all")
+    r_sig = _run_cli(["run", "--pdf", str(signed_pdf), "--format", "pdf", "--force-ocr"], env_extra=env)
+    assert r_sig.returncode == 4
+    validate_against_schema(json.loads(r_sig.stdout), "CliErrorEnvelope")
+
+    # >30 clean_unicode pages under --force-ocr MUST trigger Exit 7 (--confirm-heavy gate)
+    clean32 = make_clean_unicode_pdf(
+        tmp_path / "clean_32p.pdf",
+        pages_text=[[f"Trang số {i} văn bản Unicode sạch gốc điện tử."] for i in range(1, 33)],
+    )
+    r_heavy = _run_cli(["run", "--pdf", str(clean32), "--format", "pdf", "--force-ocr"], env_extra=env)
+    assert r_heavy.returncode == 7
+    err_h = json.loads(r_heavy.stdout)
+    validate_against_schema(err_h, "CliErrorEnvelope")
+    assert err_h["error_code"] == "HEAVY_OR_SETUP_CONSENT_REQUIRED"
+
+
+def test_us4_alignment_audit_pass_fail_null_and_in_place_rollback(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T021 (FR-010, FR-011, SC-006): Verify VerificationReceipt.alignment_audit:
+    - PASS on aligned OCR PDF & blank/near-blank PDFs (hit_rate=None when no ink)
+    - null on text-only md/txt exports
+    - FAIL Exit 6 on >6pt CropBox-overflowing words or zero-area/non-finite coords
+    - FAIL Exit 6 on shifted/flipped overlays with word_core_ink_hit_rate < 0.60
+    - --in-place rolls back and leaves source untouched on Exit 6 alignment failure
+    """
+    import _verifier as verifier
+    from conftest import _write_unicode_lines
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # 1. Text-only export -> alignment_audit is null
+    src_blank = make_scanned_pdf(tmp_path / "blank_only.pdf", page_texts=[[]], blank_pages={1}, dpi=72)
+    r_md = _run_cli(["run", "--pdf", str(src_blank), "--format", "md"], env_extra=env)
+    assert r_md.returncode == 0, r_md.stderr
+    rec_md = json.loads(r_md.stdout)
+    validate_against_schema(rec_md, "VerificationReceipt")
+    assert rec_md["alignment_audit"] is None
+
+    # 2. Blank PDF export -> alignment_audit.passed True, word_core_ink_hit_rate None
+    r_bpdf = _run_cli(["run", "--pdf", str(src_blank), "--format", "pdf"], env_extra=env)
+    assert r_bpdf.returncode == 0, r_bpdf.stderr
+    rec_bpdf = json.loads(r_bpdf.stdout)
+    validate_against_schema(rec_bpdf, "VerificationReceipt")
+    aa_blank = rec_bpdf["alignment_audit"]
+    assert aa_blank is not None
+    assert aa_blank["passed"] is True
+    assert aa_blank["checked_pages"] == 1
+    assert aa_blank["out_of_bounds_pages"] == []
+    assert aa_blank["word_core_ink_hit_rate"] is None
+
+    # 3. Aligned OCR PDF -> PASS with alignment_audit.passed == True
+    src_aligned = make_scanned_pdf(
+        tmp_path / "aligned_scan.pdf",
+        page_texts=[["CHƯƠNG 1: NỘI DUNG TIẾNG VIỆT", "Đoạn văn kiểm tra độ trùng khớp mực in."]],
+        dpi=96,
+    )
+    r_al = _run_cli(["run", "--pdf", str(src_aligned), "--format", "pdf"], env_extra=env)
+    assert r_al.returncode == 0, f"stderr={r_al.stderr}\nstdout={r_al.stdout}"
+    rec_al = json.loads(r_al.stdout)
+    validate_against_schema(rec_al, "VerificationReceipt")
+    aa_al = rec_al["alignment_audit"]
+    assert aa_al is not None and aa_al["passed"] is True
+    assert aa_al["checked_pages"] == 1
+    assert aa_al["out_of_bounds_pages"] == []
+    assert aa_al["max_overflow_pt"] <= 6.0
+
+    # 4. Out-of-bounds (> 6 pt CropBox overflow) word on newly OCRed page -> FAIL Exit 6
+    src_oob = make_scanned_pdf(tmp_path / "oob_verify.pdf", page_texts=[["Trang kiểm tra tràn lề"]], dpi=72)
+    oob_sha16 = cs.sha256_file(src_oob)[:16]
+    oob_out = tmp_path / "oob_verify_out.pdf"
+    doc = pymupdf.open(str(src_oob))
+    _write_unicode_lines(doc[0], [(72.0, 900.0, "Chữ tràn ra ngoài biên dưới trang", 12.0)], render_mode=3)
+    doc.save(str(oob_out))
+    doc.close()
+    cdir_oob = cs.get_doc_cache_dir(oob_sha16, "balanced", create=True)
+    cs.save_page_cache_entry(
+        cdir_oob,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": oob_sha16,
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": [72.0, 888.0, 320.0, 904.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "Chữ tràn ra ngoài biên dưới trang",
+                    "confidence": 0.95,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.95,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
+    )
+    rec_oob = verifier.verify_outputs(
+        source_pdf=src_oob,
+        output_pdf=oob_out,
+        profile="balanced",
+        cache_dir=cdir_oob,
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_oob, "VerificationReceipt")
+    assert rec_oob["status"] == "FAIL"
+    assert rec_oob["exit_code"] == 6
+    assert rec_oob["alignment_audit"]["passed"] is False
+    assert 1 in rec_oob["alignment_audit"]["out_of_bounds_pages"]
+    assert rec_oob["alignment_audit"]["max_overflow_pt"] > 6.0
+
+    # 5. Shifted / flipped OCR overlay on white background with substantial ink ONLY at top (y=85..260),
+    #    while OCR words sit down at y=680..700 -> word_core_ink_hit_rate < 0.60 -> FAIL Exit 6
+    src_shift = make_scanned_pdf(
+        tmp_path / "shifted_overlay.pdf",
+        page_texts=[
+            [
+                "CHƯƠNG 1: DÒNG MỰC IN PHÍA TRÊN CÙNG",
+                "Đoạn văn bản thứ nhất cung cấp mật độ mực in thực tế trên nửa trên của trang.",
+                "Đoạn văn bản thứ hai tiếp tục nội dung tiếng Việt có dấu ắ ặ ể ỗ ự đ.",
+                "Đoạn văn bản thứ ba bảo đảm trang có đủ mực để kiểm toán độ lệch chữ.",
+                "Đoạn văn bản thứ tư hoàn thiện vùng nội dung phía trên trang giấy A4.",
+                "Đoạn văn bản thứ năm giữ toàn bộ nửa dưới trang màu trắng hoàn toàn.",
+            ]
+        ],
+        dpi=96,
+    )
+    shift_sha = cs.sha256_file(src_shift)
+    shift_orig_bytes = src_shift.read_bytes()
+    cdir_shift = cs.get_doc_cache_dir(shift_sha[:16], "balanced", create=True)
+    cs.save_page_cache_entry(
+        cdir_shift,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": shift_sha[:16],
+            "profile": "balanced",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": [72.0, 680.0, 480.0, 700.0],
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": "Chữ đặt lệch hoàn toàn xuống vùng trắng phía dưới",
+                    "confidence": 0.95,
+                    "column_index": 0,
+                }
+            ],
+            "mean_confidence": 0.95,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
+    )
+    # Also verifies --in-place rollback protection when alignment_audit fails!
+    r_ip_fail = _run_cli(["export", "--pdf", str(src_shift), "--format", "pdf", "--in-place"], env_extra=env)
+    assert r_ip_fail.returncode == 6, f"expected 6, got {r_ip_fail.returncode}: {r_ip_fail.stdout}"
+    rec_ip_fail = json.loads(r_ip_fail.stdout)
+    validate_against_schema(rec_ip_fail, "VerificationReceipt")
+    assert rec_ip_fail["status"] == "FAIL"
+    assert rec_ip_fail["alignment_audit"]["passed"] is False
+    assert rec_ip_fail["alignment_audit"]["word_core_ink_hit_rate"] is not None
+    assert rec_ip_fail["alignment_audit"]["word_core_ink_hit_rate"] < 0.60
+    assert rec_ip_fail["source_untouched"] is True
+    assert src_shift.read_bytes() == shift_orig_bytes
+    assert not list(tmp_path.glob("*.tmp.pdf"))
+
+
+
+

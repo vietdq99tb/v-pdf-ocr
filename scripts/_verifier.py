@@ -6,6 +6,7 @@ specs/001-v-pdf-ocr-skill/data-model.md and Constitution Principle V.
 
 from __future__ import annotations
 
+import math
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,170 @@ def _collect_cache_metadata(
 
     routing["ocr_pages_total"] = routing["scanned_image"] + routing["corrupt_prior_ocr"]
     return entries, flagged, routing, zero_silent_drops
+
+
+def _select_stratified_indices(indices: list[int], max_samples: int = 16) -> list[int]:
+    """Select up to max_samples evenly spaced items preserving ascending order."""
+    n = len(indices)
+    if n <= max_samples:
+        return list(indices)
+    if max_samples <= 1:
+        return [indices[0]]
+    return [indices[round(i * (n - 1) / (max_samples - 1))] for i in range(max_samples)]
+
+
+def _page_words_core_ink_stats(
+    page: pymupdf.Page,
+    words: list[tuple[Any, ...]],
+) -> tuple[int, int]:
+    """Render page at 96 DPI grayscale and count words whose 15%-inset core box hits dark ink (< 242).
+
+    Returns (hits, eligible). Returns (0, 0) for blank or near-blank pages (< 0.002 dark pixel ratio).
+    """
+    if not words:
+        return 0, 0
+    try:
+        pix = page.get_pixmap(dpi=96, colorspace=pymupdf.csGRAY, alpha=False)
+        samples = pix.samples
+        total_px = len(samples)
+        if total_px <= 0 or pix.width <= 0 or pix.height <= 0:
+            return 0, 0
+        # Fast ink presence check (blank/near-blank threshold = 0.002)
+        dark_px = sum(1 for b in samples if b < 242)
+        if (dark_px / total_px) < 0.002:
+            return 0, 0
+
+        rect = pymupdf.Rect(page.rect)
+        pw = float(rect.width)
+        ph = float(rect.height)
+        if pw <= 0.0 or ph <= 0.0:
+            return 0, 0
+        sx = pix.width / pw
+        sy = pix.height / ph
+        img_w = pix.width
+        img_h = pix.height
+
+        hits = 0
+        eligible = 0
+        for w in words:
+            try:
+                wx0, wy0, wx1, wy1 = (float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not all(math.isfinite(v) for v in (wx0, wy0, wx1, wy1)):
+                continue
+            if wx1 <= wx0 or wy1 <= wy0:
+                continue
+            dx = (wx1 - wx0) * 0.15
+            dy = (wy1 - wy0) * 0.15
+            cx0 = (wx0 + dx - rect.x0) * sx
+            cx1 = (wx1 - dx - rect.x0) * sx
+            cy0 = (wy0 + dy - rect.y0) * sy
+            cy1 = (wy1 - dy - rect.y0) * sy
+            px0 = max(0, min(img_w - 1, int(math.floor(cx0))))
+            px1 = max(px0 + 1, min(img_w, int(math.ceil(cx1))))
+            py0 = max(0, min(img_h - 1, int(math.floor(cy0))))
+            py1 = max(py0 + 1, min(img_h, int(math.ceil(cy1))))
+            eligible += 1
+            hit = False
+            for py in range(py0, py1):
+                off = py * img_w
+                row_slice = samples[off + px0 : off + px1]
+                if row_slice and min(row_slice) < 242:
+                    hit = True
+                    break
+            if hit:
+                hits += 1
+        return hits, eligible
+    except Exception:
+        return 0, 0
+
+
+def _audit_pdf_alignment(
+    out_doc: pymupdf.Document,
+    entries: dict[int, dict[str, Any]],
+    baseline_modes: dict[int, str],
+    *,
+    is_split_2up: bool,
+) -> dict[str, Any]:
+    """Perform full-document word bbox geometry audit + stratified <=16-page 96 DPI ink-hit sample."""
+    checked_pages = 0
+    out_of_bounds_pages: list[int] = []
+    max_overflow_pt = 0.0
+    ink_candidates: list[tuple[int, list[tuple[Any, ...]]]] = []
+
+    for idx in range(out_doc.page_count):
+        pnum = idx + 1
+        checked_pages += 1
+        page = out_doc[idx]
+        crop = pymupdf.Rect(page.cropbox)
+        try:
+            words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
+        except Exception:
+            words = []
+
+        if is_split_2up:
+            is_newly_written = True
+            is_invisible_ocr = False
+        else:
+            entry = entries.get(pnum)
+            if entry is not None:
+                mode = str(entry.get("routing_mode", "scanned_image"))
+                has_lines = bool(entry.get("lines"))
+            else:
+                mode = baseline_modes.get(pnum, "scanned_image")
+                has_lines = bool(words)
+            is_newly_written = mode in ("scanned_image", "corrupt_prior_ocr", "legacy_vn")
+            is_invisible_ocr = mode in ("scanned_image", "corrupt_prior_ocr") and has_lines
+
+        page_bad = False
+        for w in words:
+            try:
+                wx0, wy0, wx1, wy1 = (float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+            except (TypeError, ValueError, IndexError):
+                page_bad = True
+                continue
+            if not all(math.isfinite(v) for v in (wx0, wy0, wx1, wy1)):
+                page_bad = True
+                continue
+            if wx1 <= wx0 or wy1 <= wy0:
+                page_bad = True
+                continue
+            if is_newly_written:
+                ov = max(0.0, crop.x0 - wx0, crop.y0 - wy0, wx1 - crop.x1, wy1 - crop.y1)
+                if ov > max_overflow_pt:
+                    max_overflow_pt = ov
+                if ov > 6.0:
+                    page_bad = True
+
+        if page_bad:
+            out_of_bounds_pages.append(pnum)
+        if is_invisible_ocr and words:
+            ink_candidates.append((idx, words))
+
+    sampled_indices = _select_stratified_indices(list(range(len(ink_candidates))), max_samples=16)
+    sampled_ink_pages: list[int] = []
+    total_hits = 0
+    total_eligible = 0
+    for c_i in sampled_indices:
+        p_idx, p_words = ink_candidates[c_i]
+        sampled_ink_pages.append(p_idx + 1)
+        hits, eligible = _page_words_core_ink_stats(out_doc[p_idx], p_words)
+        total_hits += hits
+        total_eligible += eligible
+
+    hit_rate: float | None = (
+        round(total_hits / total_eligible, 4) if total_eligible > 0 else None
+    )
+    passed = (len(out_of_bounds_pages) == 0) and (hit_rate is None or hit_rate >= 0.60)
+    return {
+        "checked_pages": checked_pages,
+        "out_of_bounds_pages": out_of_bounds_pages,
+        "max_overflow_pt": round(max_overflow_pt, 2),
+        "sampled_ink_pages": sampled_ink_pages,
+        "word_core_ink_hit_rate": hit_rate,
+        "passed": passed,
+    }
 
 
 def verify_outputs(
@@ -158,6 +323,7 @@ def verify_outputs(
     page_count_after = page_count_before
     all_nfc_clean = True
     searchable_text_valid = True
+    alignment_audit: dict[str, Any] | None = None
 
     if output_pdf is None and not output_texts:
         errors.append("Không có tệp đầu ra nào được chỉ định để kiểm định.")
@@ -284,6 +450,28 @@ def verify_outputs(
                             if any_non_blank and non_blank_extracted == 0:
                                 searchable_text_valid = False
                                 errors.append("PDF đầu ra sau khi tách 2-up không trích xuất được văn bản.")
+
+                        # Mandatory full-book bbox geometry + stratified <=16-page 96 DPI ink-hit audit
+                        alignment_audit = _audit_pdf_alignment(
+                            out_doc,
+                            entries,
+                            baseline_modes,
+                            is_split_2up=bool(expect_split_2up or geometry_mode == "split_2up"),
+                        )
+                        if not alignment_audit["passed"]:
+                            if alignment_audit["out_of_bounds_pages"]:
+                                sample_oob = alignment_audit["out_of_bounds_pages"][:10]
+                                errors.append(
+                                    f"Kiểm toán căn chỉnh phát hiện {len(alignment_audit['out_of_bounds_pages'])} trang "
+                                    f"có hộp chữ tràn khung CropBox (>6pt) hoặc tọa độ lỗi "
+                                    f"(tràn tối đa {alignment_audit['max_overflow_pt']} pt; trang: {sample_oob})."
+                                )
+                            hit_rate = alignment_audit["word_core_ink_hit_rate"]
+                            if hit_rate is not None and hit_rate < 0.60:
+                                errors.append(
+                                    f"Kiểm toán khớp mực in thất bại: word_core_ink_hit_rate={hit_rate:.4f} < 0.60 "
+                                    f"trên các trang mẫu {alignment_audit['sampled_ink_pages']}."
+                                )
                 finally:
                     out_doc.close()
             except Exception as exc:
@@ -361,6 +549,7 @@ def verify_outputs(
         and searchable_text_valid
         and zero_silent_drops
         and all(item["readable_verified"] for item in outputs)
+        and (alignment_audit is None or bool(alignment_audit["passed"]))
     )
 
     temp_cleaned = False
@@ -387,4 +576,5 @@ def verify_outputs(
         "flagged_pages": flagged_pages,
         "temp_cleaned": temp_cleaned,
         "errors": errors,
+        "alignment_audit": alignment_audit,
     }

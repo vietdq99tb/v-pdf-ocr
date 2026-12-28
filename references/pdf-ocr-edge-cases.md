@@ -22,14 +22,15 @@ Older scanners frequently embed garbled invisible OCR text (`\ufffd`, broken `a'
 
 - **Dangerous Bug**: Calling `page.add_redact_annot(page.rect)` *without* `fill=False` paints an opaque white rectangle over the entire page image when `page.apply_redactions(...)` executes, destroying the scanned image visually.
 - **Verified Safe Pattern (`scripts/_pdf_layer_writer.py`)**:
+  Unions `page.rect`, `page.cropbox`, `page.mediabox`, and every finite text block/line/span bbox discovered via `page.get_text("dict", clip=pymupdf.INFINITE_RECT())`, expands by `+ 8.0 pt` on all four sides (eliminating spans overflowing `> 700 pt` outside the visible frame), then applies:
   ```python
-  page.add_redact_annot(page.rect, fill=False)
+  page.add_redact_annot(expanded_rect, fill=False)
   page.apply_redactions(
       images=pymupdf.PDF_REDACT_IMAGE_NONE,
       graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
   )
   ```
-  This removes 100% of broken text operators while leaving raster XObjects, stamps, and vector graphics pixel-for-pixel intact.
+  This removes 100% of broken/out-of-bounds text operators while leaving raster XObjects, stamps, and vector graphics pixel-for-pixel intact.
 
 ---
 
@@ -40,7 +41,8 @@ Live verification on `PyMuPDF 1.28.2` + Windows `arial.ttf` / `tahoma.ttf` revea
 2. **MuPDF `U+1E00–U+1EFF` Virtual Space Omission**: Even when placing words separately at `gap >= 0.30 * fs`, MuPDF's `stext` extractor omits synthesized virtual spaces after characters in Latin Extended Additional (`U+1E00–U+1EFF`, e.g., `ề`, `ữ`, `ắ`, `ặ`, `ể`, `ỗ`, `ự`), turning `"về Giải tích"` into `"vềGiải tích"` and `"ắ ặ ể"` into `"ắặể"`.
 
 **Verified Fix (`scripts/_pdf_layer_writer.py`)**:
-- Place each Unicode NFC word individually with the Vietnamese TrueType font (`VPDF_FONT_PATH` / `arial.ttf` / NotoSans) using linear width+gap scaling (`s_min = 0.30 * fs`, scaling `fs` proportionally when `W_req > W_t`).
+- **Windows Safe Font Priority & Cached NFC/`;` Self-Test**: Auto-discovery on Windows probes `segoeui.ttf`, `calibri.ttf`, and `consola.ttf` **before** `arial.ttf`, `tahoma.ttf`, and `times.ttf` (which map `;` `U+003B` → `;` `U+037E` on Windows builds, failing NFC round-trip checks). Every candidate is verified via `@functools.lru_cache(maxsize=32)` `_font_passes_nfc_cmap_self_test(font_path)` probing `"Tiếng Việt ắ ặ ể ỗ ự đ ; : , . - ( ) / 0123"`. Failing auto-discovered fonts are skipped; failing explicit `VPDF_FONT_PATH` aborts early with `Exit Code 2` (`INVALID_FONT`).
+- Place each Unicode NFC word individually with the verified Vietnamese TrueType font (`VPDF_FONT_PATH` / `segoeui.ttf` / `NotoSans-Regular.ttf`) using linear width+gap scaling (`s_min = 0.30 * fs`, scaling `fs` proportionally when `W_req > W_t`).
 - Explicitly append an ASCII space `" "` immediately after each non-final word using PDF Base-14 `pymupdf.Font("helv")` (whose space glyph ALWAYS maps cleanly to ASCII `U+0020`, never `\xa0`, and forces deterministic word separation after every `U+1E00–U+1EFF` glyph).
 - For tilted lines (`abs(angle_deg) > 1.5`), commit via per-line `TextWriter.write_text(..., morph=(pivot, pymupdf.Matrix(angle_deg)))`.
 
@@ -51,8 +53,9 @@ Live verification on `PyMuPDF 1.28.2` + Windows `arial.ttf` / `tahoma.ttf` revea
 Each page is classified independently during `probe`:
 - `clean_unicode`: Left 100% untouched in Searchable PDF (`0` OCR time, crisp vector fonts preserved); text lines extracted directly to cache for instant Markdown export.
 - `legacy_vn`: Detected per-span via `.Vn*` (`TCVN3`, including all-caps `.VnTimeH`/`.VnArialH`) or `VNI-*` (`VNI-Windows`) font names, decoded directly in-process to Unicode NFC (`U+1EA0–U+1EF9`). When writing Searchable PDF on a born-digital `legacy_vn` page (no full-page background scan image), the legacy glyphs are stripped with `fill=False` and replaced visibly (`render_mode=0`) using the Vietnamese Unicode TrueType font so the page is both readable without legacy fonts installed and 100% searchable.
-- `corrupt_prior_ocr`: Broken hidden text stripped safely (`fill=False`), then re-OCRed fresh.
-- `scanned_image`: Rendered at `200 DPI` (`balanced`) or `280 DPI` (`accurate`) and OCRed offline.
+- `corrupt_prior_ocr`: Broken hidden text **or** full-image scanned pages (`>= 85%` coverage) with overflowing prior text (`> 12.0 pt` or `>= 10%` lines `> 6.0 pt`) stripped safely across expanded union bbox (`fill=False`), then re-OCRed fresh. Explicit `--force-ocr` on `probe`/`run` overrides `clean_unicode`/`legacy_vn` to `corrupt_prior_ocr` (invalidating stale non-OCR cache entries while preserving OCR resume hits).
+- `scanned_image`: Rendered adaptively (`200 DPI` `balanced` / `280 DPI` `accurate`, capped at `2800`/`3500 px` long edge and `1.15×` native scan DPI with `96 DPI` floor for oversize `1 px = 1 pt` scans) with exact `(scale_x, scale_y)` back-mapping and OCRed offline using built-in local `VietOCR` config dicts (`0` outbound HTTPS YAML fetches, `uv run --offline` when `worker_env_ready == true`).
+- `VerificationReceipt.alignment_audit`: Checks full-document word bbox sanity + `6.0 pt` CropBox tolerance on newly written OCR/transcoded pages plus a stratified `<= 16`-page `96 DPI` grayscale `word_core_ink_hit_rate` audit (`< 0.60` → `FAIL Exit Code 6`, blocking `--in-place` atomic swap).
 - `blank`: Preserved untouched with `0` lines; never triggers false verification failures (and Markdown/Text exports emit at least a trailing `\n` byte so `bytes_written >= 1`).
 
 ---

@@ -24,9 +24,9 @@
 ```powershell
 python "<skill_dir>\scripts\vpdf_ocr.py" probe `
   --pdf "<path\to\input.pdf>" [--pages "1-10,25-30"] [--profile balanced|accurate] `
-  [--password-env VPDF_PASSWORD] [--out "<temp\probe.json>"]
+  [--force-ocr] [--password-env VPDF_PASSWORD] [--out "<temp\probe.json>"]
 ```
-Emits `ProbeReport` (`references/schemas.json#/$defs/ProbeReport`). Never modifies source PDF or downloads ML weights.
+Emits `ProbeReport` (`references/schemas.json#/$defs/ProbeReport`). Never modifies source PDF or downloads ML weights. Passing `--force-ocr` routes non-blank target pages to `corrupt_prior_ocr` (or keeps `scanned_image`), ignores stale `clean_unicode`/`legacy_vn` cache entries while preserving resumable OCR hits, and sets `force_ocr: true`.
 
 ### `run` — End-to-End Resumable Chunked OCR + Export + Verify
 ```powershell
@@ -35,14 +35,17 @@ python "<skill_dir>\scripts\vpdf_ocr.py" run `
   [--out-pdf "<path>"] [--out-text "<path>"] `
   [--profile balanced|accurate] [--pages "<spec>"] `
   [--chunk-size 40] [--device auto|cuda|cpu] [--batch-size 24] `
-  [--confirm-heavy] [--in-place] `
+  [--force-ocr] [--confirm-heavy] [--in-place] `
   [--allow-signed-copy] [--allow-unlock-copy] `
   [--deskew] [--split-2up] `
   [--password-env VPDF_PASSWORD] [--receipt-out "<temp\receipt.json>"]
 ```
 - `--format both` produces `<stem>_ocr.pdf` **and** `<stem>.md`.
+- `--force-ocr` forces non-blank target pages through full-extent text stripping and fresh OCR (still enforcing `/Sig` Exit `4` and `> 30`-page `--confirm-heavy` Exit `7`).
+- When `runtime_readiness.worker_env_ready == true`, worker chunks run with built-in local `VietOCR` config and `uv run --offline` (`0` outbound network calls; retries without `--offline` only if cached wheels are missing during setup).
+- Validates explicit `VPDF_FONT_PATH` early against Vietnamese NFC and semicolon (`U+003B` vs `U+037E`) round-trip checks, exiting `2` (`INVALID_FONT`) before writing outputs.
 - Persists every completed page atomically to `%LOCALAPPDATA%\v-pdf-ocr\cache\<sha256_16>_<profile>\page_<NNNN>.json`.
-- Emits `VerificationReceipt` and cleans `%TEMP%\v-pdf-ocr\<sha256_8>\` ONLY when `status == "PASS"`.
+- Emits `VerificationReceipt` (including `alignment_audit`) and cleans `%TEMP%\v-pdf-ocr\<sha256_8>\` ONLY when `status == "PASS"`.
 
 ### `export` — Zero-Re-OCR Deliverable Generation from Cache
 ```powershell
@@ -91,7 +94,7 @@ python "<skill_dir>\scripts\vpdf_ocr.py" apply-vision-patch `
 | Exit Code | Constant | `error_code` / Payload | Required Action |
 | :---: | :--- | :--- | :--- |
 | `0` | `EXIT_OK` | `ProbeReport` / `VerificationReceipt (PASS)` | Operation succeeded and verified. |
-| `2` | `EXIT_INVALID_INPUT` | `INVALID_INPUT`, `CACHE_INCOMPLETE`, `PATCH_HASH_MISMATCH` | Stop and report exact input/path/cache validation error in Vietnamese. |
+| `2` | `EXIT_INVALID_INPUT` | `INVALID_INPUT`, `INVALID_FONT`, `CACHE_INCOMPLETE`, `PATCH_HASH_MISMATCH` | Stop and report exact input/font/path/cache validation error in Vietnamese. |
 | `3` | `EXIT_AUTH_OR_PERMISSION_BLOCKED` | `AUTH_OR_PERMISSION_BLOCKED`, `MODIFY_PERMISSION_RESTRICTED` | Prompt user for ephemeral session password (`--password-env VPDF_PASSWORD`) or confirm `--allow-unlock-copy`. |
 | `4` | `EXIT_SIGNATURE_CONSENT_REQUIRED` | `SIGNATURE_CONSENT_REQUIRED`, `SIGNATURE_IN_PLACE_FORBIDDEN` | Permanently refuse `--in-place`; warn in Vietnamese and require explicit confirmation + `--allow-signed-copy`. |
 | `5` | `EXIT_FILE_LOCKED` | `FILE_LOCKED` (`WinError 32`) | Target file is open/locked (untouched). Prompt user to close viewer & reply *"thử lại"* or *"lưu tên mới"*. |

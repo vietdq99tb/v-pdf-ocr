@@ -165,6 +165,7 @@ def _dispatch_ocr_worker_chunk(
     batch_size: int,
     password_env: str | None,
     chunk_out: Path,
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Run scripts/ocr_engine_worker.py on a single chunk of pages."""
     worker_script = SCRIPT_DIR / "ocr_engine_worker.py"
@@ -173,8 +174,28 @@ def _dispatch_ocr_worker_chunk(
     mock_val = os.environ.get("VPDF_OCR_MOCK_BACKEND", "").strip()
     use_mock = bool(mock_val and mock_val != "0")
 
+    common_args = [
+        "--pdf",
+        str(pdf_path),
+        "--pages",
+        pages_spec,
+        "--profile",
+        profile,
+        "--cache-dir",
+        str(cache_dir),
+        "--device",
+        device,
+        "--batch-size",
+        str(batch_size),
+        "--out",
+        str(chunk_out),
+    ]
+    if password_env:
+        common_args.extend(["--password-env", password_env])
+
+    uv_bin: str | None = None
     if use_mock:
-        cmd = [sys.executable, str(worker_script)]
+        cmd = [sys.executable, str(worker_script), *common_args]
     else:
         uv_bin = audit._find_uv_binary()
         if not uv_bin:
@@ -182,28 +203,10 @@ def _dispatch_ocr_worker_chunk(
                 "Không tìm thấy công cụ 'uv' để chạy nhánh OCR cô lập Python 3.12. "
                 "Vui lòng cài đặt uv hoặc kiểm tra PATH."
             )
-        cmd = [uv_bin, "run", "--python", "3.12", str(worker_script)]
-
-    cmd.extend(
-        [
-            "--pdf",
-            str(pdf_path),
-            "--pages",
-            pages_spec,
-            "--profile",
-            profile,
-            "--cache-dir",
-            str(cache_dir),
-            "--device",
-            device,
-            "--batch-size",
-            str(batch_size),
-            "--out",
-            str(chunk_out),
-        ]
-    )
-    if password_env:
-        cmd.extend(["--password-env", password_env])
+        base_uv = [uv_bin, "run"]
+        if offline:
+            base_uv.append("--offline")
+        cmd = [*base_uv, "--python", "3.12", str(worker_script), *common_args]
 
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -215,6 +218,18 @@ def _dispatch_ocr_worker_chunk(
         env=env,
         check=False,
     )
+    if proc.returncode != 0 and (not use_mock) and offline and uv_bin is not None:
+        err_blob = f"{proc.stderr}\n{proc.stdout}".lower()
+        if any(tok in err_blob for tok in ("offline", "cache", "not found", "resolve", "network")):
+            retry_cmd = [uv_bin, "run", "--python", "3.12", str(worker_script), *common_args]
+            proc = subprocess.run(
+                retry_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
     if proc.returncode != 0:
         raise RuntimeError(
             f"OCR worker thất bại (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
@@ -320,6 +335,16 @@ def _export_and_verify(
                 txt_text = md_exp.assemble_document_text(ordered_entries, output_format="txt")
                 cs.atomic_write_text(dst_txt, txt_text)
                 written_texts.append(("txt", dst_txt))
+    except (ValueError, FileNotFoundError) as exc:
+        cs.emit_json_stdout(
+            cs.make_error_envelope(
+                "INVALID_FONT",
+                cs.EXIT_INVALID_INPUT,
+                str(exc),
+                {"vpdf_font_path": os.environ.get("VPDF_FONT_PATH", "").strip() or None},
+            )
+        )
+        return cs.EXIT_INVALID_INPUT
     except PermissionError as exc:
         if staged_pdf_path is not None:
             try:
@@ -406,6 +431,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
             pages_spec=args.pages,
             profile=args.profile,
             password_env=args.password_env,
+            force_ocr=args.force_ocr,
         )
     except audit.PdfAuthError as exc:
         cs.emit_json_stdout(
@@ -439,6 +465,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             profile=args.profile,
             password_env=args.password_env,
             in_place=args.in_place,
+            force_ocr=args.force_ocr,
         )
     except audit.PdfAuthError as exc:
         cs.emit_json_stdout(
@@ -493,6 +520,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         return cs.EXIT_HEAVY_OR_SETUP_CONSENT_REQUIRED
 
+    # 2b. Validate Vietnamese font early before spending time on OCR chunks
+    if args.format in ("pdf", "both"):
+        try:
+            writer.resolve_vietnamese_font_path()
+        except (ValueError, FileNotFoundError) as exc:
+            cs.emit_json_stdout(
+                cs.make_error_envelope(
+                    "INVALID_FONT",
+                    cs.EXIT_INVALID_INPUT,
+                    str(exc),
+                    {"vpdf_font_path": os.environ.get("VPDF_FONT_PATH", "").strip() or None},
+                )
+            )
+            return cs.EXIT_INVALID_INPUT
+
     cache_dir = cs.get_doc_cache_dir(report["sha256_16"], report["profile"], create=True)
     session_dir = cs.get_session_dir(report["sha256_8"], create=True)
     cs.atomic_write_json(session_dir / "probe.json", report)
@@ -527,6 +569,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     batch_size=args.batch_size,
                     password_env=args.password_env,
                     chunk_out=chunk_out,
+                    offline=bool(report["runtime_readiness"]["worker_env_ready"]),
                 )
             except Exception as exc:
                 cs.emit_json_stdout(
@@ -598,6 +641,21 @@ def cmd_export(args: argparse.Namespace) -> int:
         code, env_payload = blocked
         cs.emit_json_stdout(env_payload)
         return code
+
+    # 2b. Validate Vietnamese font early before spending time on OCR chunks
+    if args.format in ("pdf", "both"):
+        try:
+            writer.resolve_vietnamese_font_path()
+        except (ValueError, FileNotFoundError) as exc:
+            cs.emit_json_stdout(
+                cs.make_error_envelope(
+                    "INVALID_FONT",
+                    cs.EXIT_INVALID_INPUT,
+                    str(exc),
+                    {"vpdf_font_path": os.environ.get("VPDF_FONT_PATH", "").strip() or None},
+                )
+            )
+            return cs.EXIT_INVALID_INPUT
 
     cache_dir = cs.get_doc_cache_dir(report["sha256_16"], report["profile"], create=True)
 
@@ -1105,6 +1163,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--pages", default=None)
     p_probe.add_argument("--profile", choices=["balanced", "accurate"], default="balanced")
     p_probe.add_argument("--password-env", default=None)
+    p_probe.add_argument("--force-ocr", action="store_true")
     p_probe.add_argument("--out", default=None)
     p_probe.set_defaults(func=cmd_probe)
 
@@ -1125,6 +1184,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--allow-unlock-copy", action="store_true")
     p_run.add_argument("--deskew", action="store_true")
     p_run.add_argument("--split-2up", action="store_true")
+    p_run.add_argument("--force-ocr", action="store_true")
     p_run.add_argument("--password-env", default=None)
     p_run.add_argument("--receipt-out", default=None)
     p_run.set_defaults(func=cmd_run)

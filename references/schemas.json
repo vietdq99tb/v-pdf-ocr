@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://v-pdf-ocr.local/specs/001-v-pdf-ocr-skill/contracts/json-schemas.json",
-  "title": "V-PDF OCR Canonical JSON Contracts",
+  "$id": "https://v-pdf-ocr.local/specs/003-qa-alignment-offline-hardening/contracts/json-schemas.json",
+  "title": "V-PDF OCR Canonical JSON Contracts (v1.1.0)",
   "$defs": {
     "Profile": {
       "type": "string",
@@ -134,6 +134,7 @@
           "items": { "type": "integer", "minimum": 1 }
         },
         "profile": { "$ref": "#/$defs/Profile" },
+        "force_ocr": { "type": "boolean" },
         "encryption_audit": { "$ref": "#/$defs/EncryptionAudit" },
         "signature_audit": { "$ref": "#/$defs/SignatureAudit" },
         "routing_summary": { "$ref": "#/$defs/PageRoutingSummary" },
@@ -343,6 +344,36 @@
         }
       }
     },
+    "AlignmentAudit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checked_pages",
+        "out_of_bounds_pages",
+        "max_overflow_pt",
+        "sampled_ink_pages",
+        "word_core_ink_hit_rate",
+        "passed"
+      ],
+      "properties": {
+        "checked_pages": { "type": "integer", "minimum": 0 },
+        "out_of_bounds_pages": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "max_overflow_pt": { "type": "number", "minimum": 0 },
+        "sampled_ink_pages": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "word_core_ink_hit_rate": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "passed": { "type": "boolean" }
+      }
+    },
     "VerificationReceipt": {
       "type": "object",
       "additionalProperties": false,
@@ -365,7 +396,8 @@
         "zero_silent_drops",
         "flagged_pages",
         "temp_cleaned",
-        "errors"
+        "errors",
+        "alignment_audit"
       ],
       "properties": {
         "schema_version": { "const": "1.0" },
@@ -395,6 +427,9 @@
         "errors": {
           "type": "array",
           "items": { "type": "string" }
+        },
+        "alignment_audit": {
+          "oneOf": [{ "$ref": "#/$defs/AlignmentAudit" }, { "type": "null" }]
         }
       }
     },

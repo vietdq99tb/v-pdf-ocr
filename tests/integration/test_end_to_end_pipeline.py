@@ -50,7 +50,11 @@ def test_us1_one_shot_short_scanned_pdf_and_bookmark_handshake(
     src_pdf = make_scanned_pdf(
         bracketed_workspace / "Tài liệu [Mẫu] Ngắn.pdf",
         page_texts=[
-            [f"CHƯƠNG {i}: NỘI DUNG TIẾNG VIỆT", f"Đoạn văn trang {i} với dấu ắ ặ ể ỗ ự đ."]
+            [
+                f"CHƯƠNG {i}: NỘI DUNG TIẾNG VIỆT",
+                f"Đoạn văn trang {i} với dấu ắ ặ ể ỗ ự đ.",
+                "Tài liệu giữ nguyên ảnh gốc và cho phép tìm kiếm toàn văn chính xác.",
+            ]
             for i in range(1, 7)
         ],
         dpi=72,
@@ -375,8 +379,37 @@ def test_us4_complexity_flagging_render_flagged_and_apply_vision_patch(
         tmp_path / "toan_va_bang.pdf",
         page_texts=[
             ["Trang 1 giới thiệu"],
-            ["Trang 2 công thức tích phân"],
-            ["Trang 3 bảng số liệu phức tạp"],
+            [
+                "Trang 2 công thức tích phân",
+                "Định nghĩa chuỗi hội tụ đều",
+                "Biểu thức hàm giải tích mở rộng",
+                "Công thức đạo hàm riêng bậc hai",
+                "Bổ đề tích phân suy rộng",
+                "Hệ thức lượng giác cơ bản",
+                "Kết quả áp dụng thực nghiệm",
+                "Chứng minh bổ đề phụ trợ",
+                "Đánh giá sai số tính toán",
+                "Tổng hợp phương pháp xấp xỉ",
+            ],
+            [
+                "Trang 3 bảng số liệu phức tạp",
+                "Cột 1   Cột 2   Cột 3   Cột 4",
+                "Hàng 1  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 2  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 3  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 4  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 5  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 6  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 7  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 8  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 9  Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 10 Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 11 Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 12 Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 13 Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 14 Dữ liệu A  Dữ liệu B  Dữ liệu C",
+                "Hàng 15 Dữ liệu A  Dữ liệu B  Dữ liệu C",
+            ],
             ["Trang 4 kết luận"],
         ],
         dpi=72,
@@ -1077,7 +1110,7 @@ def test_t044_real_optical_engine_skewed_lines_overlap_visible_tilted_quads(
         pdf_path = make_scanned_pdf(
             tmp_path / f"skew_e2e_{'ccw' if expected_angle_deg > 0 else 'cw'}.pdf",
             page_texts=[["Trang nghiêng 5 độ"]],
-            dpi=72,
+            dpi=200,
         )
         src_sha = cs.sha256_file(pdf_path)
         with pymupdf.open(str(pdf_path)) as doc:
@@ -1118,3 +1151,253 @@ def test_t044_real_optical_engine_skewed_lines_overlap_visible_tilted_quads(
                 wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
                 perp = abs((wcx - cx) * vx + (wcy - cy) * vy)
                 assert perp <= 3.0, f"E2E skewed word {token!r} drifted {perp:.2f}pt off tilted quad"
+
+
+def test_us1_builtin_vietocr_config_zero_network_multi_chunk_both_profiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T005 (FR-001, SC-001): Worker initialization for both 'balanced' and 'accurate' profiles
+    MUST make 0 outbound HTTP/HTTPS or socket calls and work with both class Cfg and SimpleNamespace Cfg stubs.
+    """
+    import contextlib
+    import socket
+    import types
+    import urllib.request
+
+    # Pre-create fake cached model weights in isolated cache root so no weight download is attempted
+    cache_dir = tmp_path / "cache_root"
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for wname in ("vgg_seq2seq.pth", "vgg_transformer.pth"):
+        (models_dir / wname).write_bytes(b"0" * 1_000_050)
+    monkeypatch.setenv("VPDF_CACHE_DIR", str(cache_dir))
+
+    # Block ALL outbound network calls
+    def _forbid_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Outbound network call forbidden during offline worker init: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
+
+    # Stub ML modules — test BOTH a class Cfg (real vietocr API) AND a SimpleNamespace Cfg (test_t035 compat)
+    class _CfgClass(dict):
+        def __init__(self, cfg_dict: dict[str, Any]) -> None:
+            super().__init__(**cfg_dict)
+            self.__dict__ = self
+
+        @staticmethod
+        def load_config_from_name(name: str) -> Any:
+            raise AssertionError(f"Cfg.load_config_from_name({name!r}) MUST NOT be called (fetches YAML over HTTPS)!")
+
+    cfg_ns = types.SimpleNamespace(
+        load_config_from_name=lambda name: (_ for _ in ()).throw(
+            AssertionError(f"Cfg.load_config_from_name({name!r}) MUST NOT be called!")
+        )
+    )
+
+    seen_configs: list[tuple[str, Any]] = []
+
+    class _StubModel:
+        def float(self) -> "_StubModel":
+            return self
+
+        def to(self, _dev: str) -> "_StubModel":
+            return self
+
+    class _StubPredictor:
+        def __init__(self, cfg: Any) -> None:
+            assert isinstance(cfg, dict)
+            assert cfg["cnn"]["pretrained"] is False
+            assert cfg["predictor"]["beamsearch"] is False
+            assert len(cfg["vocab"]) == 229
+            assert Path(cfg["weights"]).is_file()
+            seen_configs.append((cfg["seq_modeling"], type(cfg)))
+            self.config = cfg
+            self.device = cfg["device"]
+            self.model = _StubModel()
+
+        def predict_batch(self, crops: list[Any], return_prob: bool = True) -> tuple[list[str], list[float]]:
+            return (["ok"] * len(crops), [0.99] * len(crops))
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+    fake_np = types.ModuleType("numpy")
+    fake_torch = types.ModuleType("torch")
+    fake_torch.inference_mode = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)  # type: ignore[attr-defined]
+    fake_torch.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(enable_flash_sdp=lambda _f: None))  # type: ignore[attr-defined]
+    fake_rapid = types.ModuleType("rapidocr_onnxruntime")
+    fake_rapid.RapidOCR = lambda **_kw: None  # type: ignore[attr-defined]
+    fake_vietocr = types.ModuleType("vietocr")
+    fake_vietocr_tool = types.ModuleType("vietocr.tool")
+    fake_vietocr_cfg = types.ModuleType("vietocr.tool.config")
+    fake_vietocr_pred = types.ModuleType("vietocr.tool.predictor")
+    fake_vietocr_pred.Predictor = _StubPredictor  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("PIL", fake_pil),
+        ("PIL.Image", fake_pil_image),
+        ("numpy", fake_np),
+        ("torch", fake_torch),
+        ("rapidocr_onnxruntime", fake_rapid),
+        ("vietocr", fake_vietocr),
+        ("vietocr.tool", fake_vietocr_tool),
+        ("vietocr.tool.config", fake_vietocr_cfg),
+        ("vietocr.tool.predictor", fake_vietocr_pred),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    for cfg_obj, expect_cls in ((_CfgClass, _CfgClass), (cfg_ns, dict)):
+        fake_vietocr_cfg.Cfg = cfg_obj  # type: ignore[attr-defined]
+        for prof, exp_seq in (("balanced", "seq2seq"), ("accurate", "transformer")):
+            # Simulate multiple sequential chunk initializations
+            for _chunk_idx in range(2):
+                eng = worker._RealOpticalEngine(profile=prof, device_pref="cpu", batch_size=8)
+                assert eng.device == "cpu"
+                assert eng._use_fp16 is False
+                assert seen_configs[-1] == (exp_seq, expect_cls)
+
+    # Also verify direct builder contract
+    c_bal = worker._build_builtin_vietocr_config("balanced")
+    c_acc = worker._build_builtin_vietocr_config("accurate")
+    assert c_bal["seq_modeling"] == "seq2seq"
+    assert c_acc["seq_modeling"] == "transformer"
+    assert c_bal["backbone"] == "vgg19_bn"
+    assert c_acc["backbone"] == "vgg19_bn"
+    assert c_bal["cnn"]["pretrained"] is False
+    assert c_acc["cnn"]["pretrained"] is False
+    assert c_bal["cnn"]["hidden"] == 256
+    assert c_acc["cnn"]["hidden"] == 256
+    assert c_bal["dataset"] == {"image_height": 32, "image_min_width": 32, "image_max_width": 512}
+    assert c_acc["dataset"] == {"image_height": 32, "image_min_width": 32, "image_max_width": 512}
+    assert c_bal["predictor"]["beamsearch"] is False
+    assert c_acc["predictor"]["beamsearch"] is False
+    assert len(c_bal["vocab"]) == 229
+    assert c_bal["vocab"] == c_acc["vocab"]
+    assert unicodedata.is_normalized("NFC", c_bal["vocab"])
+
+
+def test_us3_worker_adaptive_dpi_oversize_page_and_exact_scale_backmapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T018 (FR-007, SC-005): _RealOpticalEngine.ocr_page MUST render oversize 1576x2050 pt
+    (1 px = 1 pt) pages at adaptive DPI (96, >= 3x fewer pixels than fixed 280 DPI) and map
+    detected pixel coordinates back to original PDF points using exact (page_w/orig_w, page_h/orig_h).
+    """
+    import contextlib
+    import types
+
+    seen_dims: list[tuple[int, int]] = []
+
+    class _DimImg:
+        def __init__(self, width: int, height: int) -> None:
+            self.width = int(width)
+            self.height = int(height)
+
+        def crop(self, box: tuple[int, int, int, int]) -> "_DimImg":
+            return _DimImg(max(1, box[2] - box[0]), max(1, box[3] - box[1]))
+
+        def rotate(self, _angle: float, expand: bool = True, fillcolor: Any = None) -> "_DimImg":
+            return _DimImg(self.width, self.height)
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+
+    def _frombytes(_m: str, sz: tuple[int, int], _s: bytes) -> _DimImg:
+        seen_dims.append((sz[0], sz[1]))
+        return _DimImg(sz[0], sz[1])
+
+    fake_pil_image.frombytes = _frombytes  # type: ignore[attr-defined]
+    fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+    fake_np = types.ModuleType("numpy")
+    fake_np.array = lambda img: img  # type: ignore[attr-defined]
+
+    class _StubModel:
+        def float(self) -> "_StubModel":
+            return self
+
+        def to(self, _dev: str) -> "_StubModel":
+            return self
+
+    class _StubPredictor:
+        def __init__(self, cfg: Any) -> None:
+            self.config = cfg
+            self.device = cfg["device"]
+            self.model = _StubModel()
+
+        def predict_batch(self, crops: list[_DimImg], return_prob: bool = True) -> tuple[list[str], list[float]]:
+            return (["Khổ lớn tiếng Việt"] * len(crops), [0.98] * len(crops))
+
+    class _CornerRapid:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __call__(self, img: _DimImg, **_kw: Any) -> tuple[list[Any], float]:
+            # Return a box covering exact 25%..75% horizontally and 40%..45% vertically in pixel space
+            x0, x1 = img.width * 0.25, img.width * 0.75
+            y0, y1 = img.height * 0.40, img.height * 0.45
+            return ([[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]], 0.01)
+
+        def text_cls(self, crops: list[_DimImg]) -> tuple[list[_DimImg], list[list[Any]], float]:
+            return (crops, [["0", 0.99] for _ in crops], 0.005)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.inference_mode = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)  # type: ignore[attr-defined]
+    fake_torch.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(enable_flash_sdp=lambda _f: None))  # type: ignore[attr-defined]
+    fake_rapid = types.ModuleType("rapidocr_onnxruntime")
+    fake_rapid.RapidOCR = _CornerRapid  # type: ignore[attr-defined]
+    fake_vietocr = types.ModuleType("vietocr")
+    fake_vietocr_tool = types.ModuleType("vietocr.tool")
+    fake_vietocr_cfg = types.ModuleType("vietocr.tool.config")
+    fake_vietocr_cfg.Cfg = types.SimpleNamespace()  # type: ignore[attr-defined]
+    fake_vietocr_pred = types.ModuleType("vietocr.tool.predictor")
+    fake_vietocr_pred.Predictor = _StubPredictor  # type: ignore[attr-defined]
+
+    cache_dir = tmp_path / "ov_cache"
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    (models_dir / "vgg_transformer.pth").write_bytes(b"0" * 1_000_050)
+    monkeypatch.setenv("VPDF_CACHE_DIR", str(cache_dir))
+
+    for mod_name, mod_obj in (
+        ("PIL", fake_pil),
+        ("PIL.Image", fake_pil_image),
+        ("numpy", fake_np),
+        ("torch", fake_torch),
+        ("rapidocr_onnxruntime", fake_rapid),
+        ("vietocr", fake_vietocr),
+        ("vietocr.tool", fake_vietocr_tool),
+        ("vietocr.tool.config", fake_vietocr_cfg),
+        ("vietocr.tool.predictor", fake_vietocr_pred),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    oversize_pdf = make_scanned_pdf(
+        tmp_path / "worker_ov_1576x2050.pdf",
+        page_texts=[["Trang khổ lớn kiểm tra scale_x/scale_y"]],
+        page_size=(1576.0, 2050.0),
+        dpi=72,
+    )
+
+    eng = worker._RealOpticalEngine(profile="accurate", device_pref="cpu", batch_size=8)
+    with pymupdf.open(str(oversize_pdf)) as doc:
+        lines, _conf, _flags = eng.ocr_page(doc[0], profile="accurate")
+
+    assert len(seen_dims) == 1
+    rw, rh = seen_dims[0]
+    naive_px = (1576.0 * 280.0 / 72.0) * (2050.0 * 280.0 / 72.0)
+    assert naive_px / (rw * rh) >= 3.0, f"Expected >= 3x fewer pixels, got {rw}x{rh}"
+
+    # Verify exact (scale_x, scale_y) back-mapping to original 1576 x 2050 pt coordinates
+    assert len(lines) == 1
+    bx0, by0, bx1, by1 = lines[0]["bbox_pt"]
+    assert abs(bx0 - 1576.0 * 0.25) <= 2.0
+    assert abs(bx1 - 1576.0 * 0.75) <= 2.0
+    assert abs(by0 - 2050.0 * 0.40) <= 2.0
+    assert abs(by1 - 2050.0 * 0.45) <= 2.0
+
+

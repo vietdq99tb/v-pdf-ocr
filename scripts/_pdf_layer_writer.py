@@ -11,11 +11,13 @@ Implements verified R4 rules:
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import shutil
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +28,73 @@ import _pdf_audit as audit
 import _vn_text as vn
 
 
+_FONT_SELF_TEST_PROBE = "Tiếng Việt ắ ặ ể ỗ ự đ ; : , . - ( ) / 0123"
+
+
+@functools.lru_cache(maxsize=32)
+def _font_passes_nfc_cmap_self_test(font_path: str) -> tuple[bool, str]:
+    """Verify via in-memory TextWriter round-trip that font preserves NFC, ';' (U+003B), and zero U+037E/\\xa0."""
+    doc: pymupdf.Document | None = None
+    try:
+        font = pymupdf.Font(fontfile=font_path)
+        for ch in ("ắ", "ặ", "ể", "ỗ", "ự", "đ"):
+            if font.has_glyph(ord(ch)) <= 0:
+                return False, f"thiếu glyph tiếng Việt '{ch}' (U+{ord(ch):04X})"
+
+        space_font = pymupdf.Font("helv")
+        doc = pymupdf.open()
+        page = doc.new_page(width=595.0, height=100.0)
+        tw = pymupdf.TextWriter(page.rect)
+        words = _FONT_SELF_TEST_PROBE.split()
+        cur_x = 20.0
+        for idx, word in enumerate(words):
+            tw.append((cur_x, 50.0), word, font=font, fontsize=12.0)
+            w_len = font.text_length(word, fontsize=12.0)
+            if idx < len(words) - 1:
+                tw.append((cur_x + w_len, 50.0), " ", font=space_font, fontsize=12.0)
+            cur_x += w_len + 6.0
+        tw.write_text(page, render_mode=3)
+        extracted = page.get_text("text")
+
+        if "\u037e" in extracted:
+            return False, "ánh xạ sai dấu ';' (U+003B) thành U+037E (Greek question mark)"
+        if ";" not in extracted:
+            return False, "không giữ được dấu chấm phẩy ';' (U+003B) khi trích xuất"
+        if "\u00a0" in extracted:
+            return False, "phát hiện khoảng trắng không ngắt U+00A0 (\\xa0) trong CMap"
+        if not unicodedata.is_normalized("NFC", extracted):
+            return False, "văn bản trích xuất không chuẩn Unicode NFC"
+        if "Tiếng" not in extracted or "đ" not in extracted:
+            return False, "mất ký tự tiếng Việt chuẩn NFC khi trích xuất ngược"
+        return True, ""
+    except Exception as exc:
+        return False, f"lỗi kiểm tra phông: {exc}"
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+
 def resolve_vietnamese_font_path() -> str:
-    """Resolve a TrueType font covering Vietnamese U+1EA0-U+1EF9 with valid ToUnicode CMap."""
-    candidates: list[Path] = []
+    """Resolve a TrueType font covering Vietnamese U+1EA0-U+1EF9 with verified NFC & punctuation CMap."""
     env_font = os.environ.get("VPDF_FONT_PATH", "").strip()
     if env_font:
-        candidates.append(Path(env_font))
+        env_path = Path(env_font)
+        if not env_path.is_file():
+            raise ValueError(
+                f"Biến môi trường VPDF_FONT_PATH trỏ tới tệp phông không tồn tại: {env_font}"
+            )
+        passed, reason = _font_passes_nfc_cmap_self_test(str(env_path))
+        if not passed:
+            raise ValueError(
+                f"Phông chữ được chỉ định qua VPDF_FONT_PATH ({env_font}) không vượt qua kiểm tra "
+                f"Unicode NFC / dấu câu: {reason}. Vui lòng chọn phông khác (ví dụ segoeui.ttf, calibri.ttf, hoặc NotoSans-Regular.ttf)."
+            )
+        return str(env_path)
 
+    candidates: list[Path] = []
     repo_root = Path(__file__).resolve().parent.parent
     for rel in ("assets/NotoSans-Regular.ttf", "fonts/NotoSans-Regular.ttf", "references/NotoSans-Regular.ttf"):
         candidates.append(repo_root / rel)
@@ -41,10 +103,12 @@ def resolve_vietnamese_font_path() -> str:
         win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
         candidates.extend(
             [
+                win_fonts / "segoeui.ttf",
+                win_fonts / "calibri.ttf",
+                win_fonts / "consola.ttf",
                 win_fonts / "arial.ttf",
                 win_fonts / "tahoma.ttf",
                 win_fonts / "times.ttf",
-                win_fonts / "segoeui.ttf",
             ]
         )
     else:
@@ -60,25 +124,67 @@ def resolve_vietnamese_font_path() -> str:
 
     for cand in candidates:
         if cand.is_file():
-            try:
-                f = pymupdf.Font(fontfile=str(cand))
-                if f.has_glyph(ord("ắ")) > 0 and f.has_glyph(ord("ự")) > 0 and f.has_glyph(ord("đ")) > 0:
-                    return str(cand)
-            except Exception:
-                continue
+            passed, _reason = _font_passes_nfc_cmap_self_test(str(cand))
+            if passed:
+                return str(cand)
 
     raise FileNotFoundError(
-        "Không tìm thấy phông TrueType hỗ trợ đầy đủ tiếng Việt (U+1EA0–U+1EF9). "
-        "Vui lòng thiết lập biến môi trường VPDF_FONT_PATH trỏ tới tệp .ttf hợp lệ."
+        "Không tìm thấy phông TrueType hỗ trợ đầy đủ tiếng Việt (U+1EA0–U+1EF9) và đạt kiểm tra "
+        "Unicode NFC / dấu ';'. Vui lòng thiết lập biến môi trường VPDF_FONT_PATH trỏ tới tệp .ttf hợp lệ."
     )
 
 
+def _finite_bbox_rect(bbox: Any) -> pymupdf.Rect | None:
+    if not bbox or len(bbox) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return pymupdf.Rect(x0, y0, x1, y1)
+
+
 def strip_page_text_preserving_images(page: pymupdf.Page) -> None:
-    """Remove broken/legacy text spans on a page while preserving 100% of raster images and vector graphics.
+    """Remove broken/legacy/out-of-bounds text spans on a page while preserving 100% of raster images and vector graphics.
+
+    Unions page.rect, cropbox, mediabox, and all finite text block/line/span bounding boxes
+    (queried with clip=INFINITE_RECT) inflated by 8.0 pt.
 
     CRITICAL (R4): fill=False is mandatory so apply_redactions never paints white over raster scans.
     """
-    page.add_redact_annot(page.rect, fill=False)
+    union_rect = pymupdf.Rect(page.rect) | pymupdf.Rect(page.cropbox) | pymupdf.Rect(page.mediabox)
+    try:
+        text_dict = page.get_text("dict", clip=pymupdf.INFINITE_RECT())
+    except Exception:
+        text_dict = {}
+
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        br = _finite_bbox_rect(block.get("bbox"))
+        if br is not None:
+            union_rect |= br
+        for line in block.get("lines", []):
+            lr = _finite_bbox_rect(line.get("bbox"))
+            if lr is not None:
+                union_rect |= lr
+            for span in line.get("spans", []):
+                sr = _finite_bbox_rect(span.get("bbox"))
+                if sr is not None:
+                    union_rect |= sr
+
+    pad = 8.0
+    expanded_rect = pymupdf.Rect(
+        union_rect.x0 - pad,
+        union_rect.y0 - pad,
+        union_rect.x1 + pad,
+        union_rect.y1 + pad,
+    )
+    page.add_redact_annot(expanded_rect, fill=False)
     page.apply_redactions(
         images=pymupdf.PDF_REDACT_IMAGE_NONE,
         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,

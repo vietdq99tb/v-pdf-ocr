@@ -5,6 +5,7 @@ runtime/GPU readiness check, 1-shot gate, and duration estimation.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -285,6 +286,23 @@ def audit_signatures(doc: pymupdf.Document) -> dict[str, Any]:
     try:
         xref_len = doc.xref_length()
         for xref in range(1, xref_len):
+            try:
+                if doc.xref_is_image(xref) or doc.xref_is_font(xref):
+                    continue
+            except Exception:
+                pass
+            if doc.xref_is_stream(xref):
+                try:
+                    raw_obj = doc.xref_object(xref, compressed=False)
+                except Exception:
+                    raw_obj = ""
+                if (
+                    "/Sig" not in raw_obj
+                    and "/DocTimeStamp" not in raw_obj
+                    and "/ETSI.RFC3161" not in raw_obj
+                    and "/ByteRange" not in raw_obj
+                ):
+                    continue
             t_k, t_v = doc.xref_get_key(xref, "Type")
             sf_k, sf_v = doc.xref_get_key(xref, "SubFilter")
             br_k, _ = doc.xref_get_key(xref, "ByteRange")
@@ -435,18 +453,90 @@ def probe_runtime_readiness(profile: str = "balanced") -> dict[str, Any]:
     }
 
 
+_ADAPTIVE_RENDER_PROFILES: dict[str, dict[str, int]] = {
+    "balanced": {"base_dpi": 200, "max_long_edge_px": 2800},
+    "accurate": {"base_dpi": 280, "max_long_edge_px": 3500},
+}
+_MIN_RENDER_DPI_FLOOR = 96
+_A4_WIDTH_PT = 595.0
+_A4_HEIGHT_PT = 842.0
+
+
+def get_dominant_scan_native_dpi(
+    page: pymupdf.Page,
+    *,
+    min_coverage: float = 0.85,
+) -> float | None:
+    """Return effective native DPI of the dominant scan image covering >= min_coverage of page."""
+    page_rect = pymupdf.Rect(page.rect)
+    page_area = abs(page_rect.width * page_rect.height)
+    if page_area <= 0.0:
+        return None
+    best_cov = 0.0
+    best_dpi: float | None = None
+    try:
+        img_infos = page.get_image_info(xrefs=False)
+    except Exception:
+        return None
+    for info in img_infos:
+        bbox = info.get("bbox")
+        if not bbox:
+            continue
+        raw_rect = pymupdf.Rect(bbox)
+        clipped = raw_rect & page_rect
+        if clipped.is_empty:
+            continue
+        cov = abs(clipped.width * clipped.height) / page_area
+        if cov < min_coverage or cov <= best_cov:
+            continue
+        img_w_px = float(info.get("width") or 0.0)
+        img_h_px = float(info.get("height") or 0.0)
+        img_w_pt = abs(float(raw_rect.width))
+        img_h_pt = abs(float(raw_rect.height))
+        if img_w_px > 0.0 and img_h_px > 0.0 and img_w_pt > 0.0 and img_h_pt > 0.0:
+            best_cov = cov
+            best_dpi = max(img_w_px * 72.0 / img_w_pt, img_h_px * 72.0 / img_h_pt)
+    return round(best_dpi, 2) if (best_dpi is not None and math.isfinite(best_dpi) and best_dpi > 0.0) else None
+
+
+def compute_effective_render_dpi(
+    page_w_pt: float,
+    page_h_pt: float,
+    profile: str,
+    native_img_dpi: float | None = None,
+) -> int:
+    """Compute adaptive OCR render DPI capping oversize long edge and native scan upscaling."""
+    cfg = _ADAPTIVE_RENDER_PROFILES.get(profile, _ADAPTIVE_RENDER_PROFILES["balanced"])
+    base_dpi = cfg["base_dpi"]
+    max_long_edge_px = cfg["max_long_edge_px"]
+
+    long_edge_pt = max(1.0, float(page_w_pt), float(page_h_pt))
+    dpi_cap_edge = math.floor(max_long_edge_px * 72.0 / long_edge_pt)
+
+    if native_img_dpi is not None and math.isfinite(float(native_img_dpi)) and float(native_img_dpi) > 0.0:
+        native_cap = math.ceil(float(native_img_dpi) * 1.15)
+    else:
+        native_cap = base_dpi
+
+    return int(max(_MIN_RENDER_DPI_FLOOR, min(base_dpi, dpi_cap_edge, native_cap)))
+
+
 def estimate_runtime(
     uncached_ocr_pages: int,
     profile: str,
     readiness: dict[str, Any],
+    *,
+    area_multiplier: float = 1.0,
 ) -> dict[str, Any]:
-    """Estimate OCR duration based on detected hardware and recognition profile."""
+    """Estimate OCR duration scaled by average adaptive rendered pixel area relative to A4."""
     if readiness.get("cuda_available"):
         device = "cuda_fp16"
-        sec_per_page = 0.65 if profile == "balanced" else 1.35
+        base_sec = 0.65 if profile == "balanced" else 1.35
     else:
         device = "cpu"
-        sec_per_page = 3.2 if profile == "balanced" else 6.5
+        base_sec = 3.2 if profile == "balanced" else 6.5
+    clamped_mult = max(0.5, min(10.0, float(area_multiplier) if math.isfinite(float(area_multiplier)) else 1.0))
+    sec_per_page = round(base_sec * clamped_mult, 3)
     total = round(max(0, int(uncached_ocr_pages)) * sec_per_page, 2)
     return {
         "device": device,
@@ -462,6 +552,7 @@ def probe_pdf(
     profile: str = "balanced",
     password_env: str | None = None,
     in_place: bool = False,
+    force_ocr: bool = False,
 ) -> dict[str, Any]:
     """Run full read-only pre-flight inspection returning a canonical ProbeReport."""
     if profile not in ("balanced", "accurate"):
@@ -497,28 +588,41 @@ def probe_pdf(
         cached_pages = 0
         uncached_ocr_pages = 0
         uncached_non_ocr_pages = 0
+        ocr_render_areas_px: list[float] = []
 
         for pnum in target_pages:
             page = doc[pnum - 1]
-            mode, legacy_enc, _metrics = vn.classify_page_text_health(page)
+            mode, legacy_enc, _metrics, decoded_lines = vn.classify_page_text_health_with_lines(page)
+            if force_ocr and mode in ("clean_unicode", "legacy_vn"):
+                mode = "corrupt_prior_ocr"
+                legacy_enc = None
             counts[mode] += 1
 
-            lines_for_2up: list[dict[str, Any]] | None = None
-            if mode in ("clean_unicode", "legacy_vn"):
-                lines_for_2up, _ = vn.extract_page_lines_decoded(page)
-            is_2up = detect_2up_candidate(page, lines_for_2up)
+            rect = page.rect
+            w_pt = float(rect.width)
+            h_pt = float(rect.height)
+            if h_pt > 0.0 and (w_pt / h_pt) >= 1.25:
+                is_2up = detect_2up_candidate(page, decoded_lines or None)
+            else:
+                is_2up = False
             if is_2up:
                 spread_2up_pages.append(pnum)
 
             is_cached = pnum in cached_set
+            if force_ocr and is_cached and mode != "blank":
+                cached_entry = cs.load_page_cache_entry(cache_dir, pnum)
+                if cached_entry is not None and cached_entry.get("routing_mode") in ("clean_unicode", "legacy_vn"):
+                    is_cached = False
             if is_cached:
                 cached_pages += 1
             elif mode in ("scanned_image", "corrupt_prior_ocr"):
                 uncached_ocr_pages += 1
+                native_dpi = get_dominant_scan_native_dpi(page)
+                eff_dpi = compute_effective_render_dpi(w_pt, h_pt, profile, native_img_dpi=native_dpi)
+                ocr_render_areas_px.append((w_pt * eff_dpi / 72.0) * (h_pt * eff_dpi / 72.0))
             else:
                 uncached_non_ocr_pages += 1
 
-            rect = page.rect
             rot = int(page.rotation) % 360
             if rot not in (0, 90, 180, 270):
                 rot = 0
@@ -528,8 +632,8 @@ def probe_pdf(
                     "page_num": pnum,
                     "routing_mode": mode,
                     "legacy_encoding": legacy_enc,
-                    "width_pt": round(float(rect.width), 2),
-                    "height_pt": round(float(rect.height), 2),
+                    "width_pt": round(w_pt, 2),
+                    "height_pt": round(h_pt, 2),
                     "rotation_deg": rot,
                     "is_2up_candidate": is_2up,
                     "cached": is_cached,
@@ -569,7 +673,19 @@ def probe_pdf(
             consent_reasons.append("IN_PLACE_REQUESTED")
 
         one_shot_eligible = len(consent_reasons) == 0
-        estimates = estimate_runtime(uncached_ocr_pages, profile, runtime_readiness)
+        base_dpi = _ADAPTIVE_RENDER_PROFILES[profile]["base_dpi"]
+        a4_baseline_area_px = (_A4_WIDTH_PT * base_dpi / 72.0) * (_A4_HEIGHT_PT * base_dpi / 72.0)
+        area_multiplier = (
+            (sum(ocr_render_areas_px) / len(ocr_render_areas_px)) / a4_baseline_area_px
+            if ocr_render_areas_px and a4_baseline_area_px > 0.0
+            else 1.0
+        )
+        estimates = estimate_runtime(
+            uncached_ocr_pages,
+            profile,
+            runtime_readiness,
+            area_multiplier=area_multiplier,
+        )
 
         return {
             "schema_version": "1.0",
@@ -581,6 +697,7 @@ def probe_pdf(
             "page_count": page_count,
             "target_pages": target_pages,
             "profile": profile,
+            "force_ocr": bool(force_ocr),
             "encryption_audit": encryption_audit,
             "signature_audit": signature_audit,
             "routing_summary": routing_summary,

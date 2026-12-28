@@ -748,3 +748,136 @@ def test_t047_split_2up_skewed_quad_aligns_words_on_both_left_and_right_pages(
                     f"{side} word {token!r} drifted off tilted baseline by {perp:.2f}pt"
                 )
 
+
+def test_us1_windows_font_priority_and_nfc_semicolon_roundtrip_self_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T006 (FR-002, FR-003, SC-002): Auto-discovery MUST prioritize NFC/punctuation-safe Windows
+    fonts ahead of arial.ttf/tahoma.ttf/times.ttf, pass cached semicolon/NFC round-trip self-test
+    (zero U+037E and zero U+00A0), and reject failing explicit VPDF_FONT_PATH with ValueError.
+    """
+    import inspect
+    import sys
+
+    # Verify Windows candidate order directly inside resolve_vietnamese_font_path source
+    src = inspect.getsource(writer.resolve_vietnamese_font_path)
+    idx_segoe = src.find('"segoeui.ttf"')
+    idx_calibri = src.find('"calibri.ttf"')
+    idx_consola = src.find('"consola.ttf"')
+    idx_arial = src.find('"arial.ttf"')
+    idx_tahoma = src.find('"tahoma.ttf"')
+    idx_times = src.find('"times.ttf"')
+    assert min(idx_segoe, idx_calibri, idx_consola) > 0
+    assert idx_segoe < idx_calibri < idx_consola < idx_arial < idx_tahoma < idx_times
+
+    # Resolved font MUST pass round-trip self-test cleanly (including semicolon ';' vs U+037E and NFC)
+    resolved = writer.resolve_vietnamese_font_path()
+    passed, reason = writer._font_passes_nfc_cmap_self_test(resolved)
+    assert passed is True, f"Resolved font failed self-test: {resolved} -> {reason}"
+    assert reason == ""
+
+    # Confirm lru_cache is active on _font_passes_nfc_cmap_self_test
+    assert hasattr(writer._font_passes_nfc_cmap_self_test, "cache_info")
+    ci_before = writer._font_passes_nfc_cmap_self_test.cache_info()
+    assert writer._font_passes_nfc_cmap_self_test(resolved) == (True, "")
+    ci_after = writer._font_passes_nfc_cmap_self_test.cache_info()
+    assert ci_after.hits == ci_before.hits + 1
+
+    # On Windows where arial.ttf maps ';' -> U+037E, verify self-test catches it and explicit VPDF_FONT_PATH rejects it
+    if sys.platform == "win32":
+        arial_path = Path(r"C:\Windows\Fonts\arial.ttf")
+        if arial_path.is_file():
+            ok_arial, reason_arial = writer._font_passes_nfc_cmap_self_test(str(arial_path))
+            if not ok_arial:
+                assert reason_arial
+                assert Path(resolved).name.lower() not in ("arial.ttf", "tahoma.ttf", "times.ttf")
+                monkeypatch.setenv("VPDF_FONT_PATH", str(arial_path))
+                with pytest.raises(ValueError) as exc_info:
+                    writer.resolve_vietnamese_font_path()
+                assert "VPDF_FONT_PATH" in str(exc_info.value)
+
+    # Full embed/extract round-trip check with ASCII punctuation & Vietnamese stacked diacritics
+    doc = pymupdf.open()
+    page = doc.new_page(width=595.0, height=200.0)
+    sample = "Tiếng Việt ắ ặ ể ỗ ự đ ; : , . - ( ) / 0123"
+    writer.embed_invisible_text_lines(
+        page,
+        [{"bbox_pt": [40.0, 60.0, 520.0, 78.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": sample}],
+        font_path=resolved,
+    )
+    extracted = page.get_text("text")
+    doc.close()
+    assert unicodedata.is_normalized("NFC", extracted)
+    assert ";" in extracted
+    assert "\u037e" not in extracted
+    assert "\u00a0" not in extracted
+    assert "Tiếng Việt" in extracted
+    assert "ắ ặ ể ỗ ự đ" in extracted
+
+
+def test_us2_strip_page_text_removes_over_700pt_oob_spans_preserving_pixels(tmp_path: Path) -> None:
+    """T012 (FR-004, SC-003): Full-extent redaction MUST eliminate 100% of hidden and visible
+    text spans overflowing > 700 pt outside page bounds while keeping raster pixels 100% identical.
+    """
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    pdf_path = tmp_path / "oob_750pt.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595.0, height=842.0)
+    png = _render_text_to_png_bytes(
+        [(72.0, 100.0, "Nội dung ảnh scan gốc cần giữ nguyên vẹn", 12.0)],
+        width=595.0,
+        height=842.0,
+        dpi=96,
+        accent_box=(380.0, 80.0, 510.0, 170.0),
+        accent_color=(0.85, 0.12, 0.12),
+    )
+    page.insert_image(page.rect, stream=png)
+    # Place hidden and visible spans far outside every edge (> 700 pt overflow)
+    _write_unicode_lines(
+        page,
+        [
+            (72.0, 100.0, "CHỮ CŨ TRONG TRANG", 12.0),
+            (72.0, 1590.0, "CHỮ ẨN TRÀN DƯỚI 748 ĐIỂM", 12.0),
+            (72.0, -720.0, "CHỮ ẨN TRÀN TRÊN 720 ĐIỂM", 12.0),
+            (1320.0, 200.0, "CHỮ HIỂN THỊ TRÀN PHẢI 725 ĐIỂM", 12.0),
+            (-710.0, 200.0, "CHỮ HIỂN THỊ TRÀN TRÁI 710 ĐIỂM", 12.0),
+        ],
+        render_mode=3,
+    )
+    _write_unicode_lines(
+        page,
+        [(72.0, 1610.0, "VISIBLE OOB OVER 760 PT", 12.0)],
+        render_mode=0,
+    )
+    doc.save(str(pdf_path), garbage=4, deflate=True)
+    doc.close()
+
+    with pymupdf.open(str(pdf_path)) as doc:
+        page = doc[0]
+        pix_before = page.get_pixmap(dpi=96, alpha=False)
+        bytes_before = pix_before.samples
+        raw_before = page.get_text("text", clip=pymupdf.INFINITE_RECT())
+        assert "TRÀN DƯỚI 748 ĐIỂM" in raw_before
+        assert "VISIBLE OOB OVER 760 PT" in raw_before
+
+        writer.strip_page_text_preserving_images(page)
+
+        raw_after = page.get_text("text", clip=pymupdf.INFINITE_RECT())
+        assert raw_after.strip() == "", f"Residual text remained after full-extent strip: {raw_after!r}"
+        dict_after = page.get_text("dict", clip=pymupdf.INFINITE_RECT())
+        remaining_spans = [
+            sp.get("text", "")
+            for b in dict_after.get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            if sp.get("text", "").strip()
+        ]
+        assert remaining_spans == [], f"Residual spans remained: {remaining_spans!r}"
+
+        pix_after = page.get_pixmap(dpi=96, alpha=False)
+        assert pix_after.samples == bytes_before, "Raster scan pixels changed during full-extent fill=False strip!"
+
+
+

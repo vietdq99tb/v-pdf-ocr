@@ -65,6 +65,61 @@ R = TypeVar("R")
 _MATH_SYMBOL_RE = re.compile(r"[∑∫√∞≈≠≤≥±×÷∂∆∇∈∉⊂⊃∪∩∀∃αβγδεθλμπσφψω]")
 _MATH_EXPR_RE = re.compile(r"(?:[A-Za-z]\s*=\s*[-+0-9A-Za-z\(\)]|\b(?:sin|cos|tan|log|lim|dx|dy)\b|[\^_]\s*\{?[0-9A-Za-z])")
 _VIETOCR_SPECIAL_TOKEN_RE = re.compile(r"(?:<pad>|<sos>|<eos>)+")
+_VIETOCR_BUILTIN_VOCAB = (
+    "aAàÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬbBcCdDđĐ"
+    "eEèÈẻẺẽẼéÉẹẸêÊềỀểỂễỄếẾệỆfFgGhHiIìÌỉỈĩĨíÍịỊ"
+    "jJkKlLmMnNoOòÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢ"
+    "pPqQrRsStTuUùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰvVwWxXyYỳỲỷỶỹỸýÝỵỴzZ"
+    "0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ "
+)
+
+
+def _build_builtin_vietocr_config(profile: str) -> dict[str, Any]:
+    """Return a self-contained zero-network VietOCR configuration dict matching upstream YAML specs."""
+    is_accurate = profile == "accurate"
+    weight_name = "vgg_transformer.pth" if is_accurate else "vgg_seq2seq.pth"
+    transformer_cfg: dict[str, Any] = (
+        {
+            "d_model": 256,
+            "nhead": 8,
+            "num_encoder_layers": 6,
+            "num_decoder_layers": 6,
+            "dim_feedforward": 2048,
+            "max_seq_length": 1024,
+            "pos_dropout": 0.1,
+            "trans_dropout": 0.1,
+        }
+        if is_accurate
+        else {
+            "encoder_hidden": 256,
+            "decoder_hidden": 256,
+            "img_channel": 256,
+            "decoder_embedded": 256,
+            "dropout": 0.1,
+        }
+    )
+    return {
+        "vocab": _VIETOCR_BUILTIN_VOCAB,
+        "device": "cpu",
+        "seq_modeling": "transformer" if is_accurate else "seq2seq",
+        "backbone": "vgg19_bn",
+        "cnn": {
+            "pretrained": False,
+            "ss": [[2, 2], [2, 2], [2, 1], [2, 1], [1, 1]],
+            "ks": [[2, 2], [2, 2], [2, 1], [2, 1], [1, 1]],
+            "hidden": 256,
+        },
+        "transformer": transformer_cfg,
+        "dataset": {
+            "image_height": 32,
+            "image_min_width": 32,
+            "image_max_width": 512,
+        },
+        "predictor": {
+            "beamsearch": False,
+        },
+        "weights": f"https://vocr.vn/data/vietocr/{weight_name}",
+    }
 
 
 def _clamp_confidence(val: Any) -> float:
@@ -225,6 +280,52 @@ def _load_mock_text_map() -> dict[int, list[dict[str, Any]]]:
     return out
 
 
+def _detect_mock_ink_bands(page: pymupdf.Page) -> list[list[float]]:
+    """Detect horizontal dark-ink bands [x0, y0, x1, y1] at 72 DPI for realistic mock OCR alignment."""
+    try:
+        pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+        samples = pix.samples
+        w_px, h_px = pix.width, pix.height
+        if w_px <= 0 or h_px <= 0 or not samples:
+            return []
+        sx = float(page.rect.width) / float(w_px)
+        sy = float(page.rect.height) / float(h_px)
+        bands: list[list[float]] = []
+        in_band = False
+        by0 = 0
+        bx0 = w_px
+        bx1 = 0
+        for y in range(h_px):
+            row = samples[y * w_px : (y + 1) * w_px]
+            first = -1
+            last = -1
+            for x in range(w_px):
+                if row[x] < 240:
+                    if first == -1:
+                        first = x
+                    last = x
+            if first != -1:
+                if not in_band:
+                    in_band = True
+                    by0 = y
+                    bx0 = first
+                    bx1 = last
+                else:
+                    if first < bx0:
+                        bx0 = first
+                    if last > bx1:
+                        bx1 = last
+            elif in_band:
+                in_band = False
+                if (y - by0) >= 4 and (bx1 - bx0) >= 8:
+                    bands.append([round(bx0 * sx, 2), round(by0 * sy, 2), round((bx1 + 1) * sx, 2), round(y * sy, 2)])
+        if in_band and (h_px - by0) >= 4 and (bx1 - bx0) >= 8:
+            bands.append([round(bx0 * sx, 2), round(by0 * sy, 2), round((bx1 + 1) * sx, 2), round(h_px * sy, 2)])
+        return bands
+    except Exception:
+        return []
+
+
 def _run_mock_ocr_page(
     page: pymupdf.Page,
     page_num: int,
@@ -323,32 +424,34 @@ def _run_mock_ocr_page(
             },
         ]
     else:
-        lines = [
-            {
-                "bbox_pt": [72.0, 75.0, min(w - 60.0, 440.0), 93.0],
-                "quad_pt": None,
-                "angle_deg": 0.0,
-                "text_nfc": f"CHƯƠNG {page_num}: NỘI DUNG NHẬN DẠNG TIẾNG VIỆT",
-                "confidence": base_conf,
-                "column_index": 0,
-            },
-            {
-                "bbox_pt": [72.0, 110.0, min(w - 60.0, 510.0), 124.0],
-                "quad_pt": None,
-                "angle_deg": 0.0,
-                "text_nfc": f"Văn bản trang {page_num} được nhận dạng ngoại tuyến chuẩn Unicode NFC: ắ ặ ể ỗ ự đ.",
-                "confidence": base_conf,
-                "column_index": 0,
-            },
-            {
-                "bbox_pt": [72.0, 134.0, min(w - 60.0, 490.0), 148.0],
-                "quad_pt": None,
-                "angle_deg": 0.0,
-                "text_nfc": "Tài liệu giữ nguyên ảnh gốc và cho phép tìm kiếm toàn văn chính xác.",
-                "confidence": base_conf,
-                "column_index": 0,
-            },
+        bands = _detect_mock_ink_bands(page)
+        default_boxes = [
+            [72.0, 72.0, min(w - 60.0, 320.0), 89.0],
+            [72.0, 100.0, min(w - 60.0, 380.0), 116.0],
+            [72.0, 122.0, min(w - 60.0, 360.0), 138.0],
         ]
+        templates = [
+            f"CHƯƠNG {page_num}: NỘI DUNG NHẬN DẠNG TIẾNG VIỆT",
+            f"Văn bản trang {page_num} được nhận dạng ngoại tuyến chuẩn Unicode NFC: ắ ặ ể ỗ ự đ.",
+            "Tài liệu giữ nguyên ảnh gốc và cho phép tìm kiếm toàn văn chính xác.",
+        ]
+        lines = []
+        target_count = min(len(templates), len(bands)) if bands else 1
+        for i in range(target_count):
+            box = bands[i] if i < len(bands) else default_boxes[i]
+            # Keep mock height realistic (avoid stretching over giant colored raster stamps)
+            if (box[3] - box[1]) > 28.0:
+                box = [box[0], box[1], box[2], round(box[1] + 16.0, 2)]
+            lines.append(
+                {
+                    "bbox_pt": box,
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": templates[i],
+                    "confidence": base_conf,
+                    "column_index": 0,
+                }
+            )
         if "math_formula" in flag_overrides:
             lines.extend(
                 [
@@ -702,12 +805,12 @@ class _RealOpticalEngine:
         self.batch_size = max(1, int(batch_size))
         self.detector = RapidOCR(use_det=True, use_cls=True, use_rec=False)
 
-        cfg_name = "vgg_transformer" if profile == "accurate" else "vgg_seq2seq"
-        config = Cfg.load_config_from_name(cfg_name)
-        _ensure_persistent_vietocr_weights(profile, config)
-        config["cnn"]["pretrained"] = False
-        config["device"] = self.device
-        config["predictor"]["beamsearch"] = False
+        config_dict = _build_builtin_vietocr_config(profile)
+        _ensure_persistent_vietocr_weights(profile, config_dict)
+        config_dict["cnn"]["pretrained"] = False
+        config_dict["device"] = self.device
+        config_dict["predictor"]["beamsearch"] = False
+        config: Any = Cfg(config_dict) if isinstance(Cfg, type) else config_dict
         self.predictor = Predictor(config)
         # Keep VietOCR model weights strictly in float32 and disable torch.amp.autocast(float16):
         # upstream VietOCR Seq2Seq asserts exact `(output == hidden).all()` (seq2seq.py:93, fails
@@ -895,10 +998,14 @@ class _RealOpticalEngine:
         *,
         profile: str,
     ) -> tuple[list[dict[str, Any]], float, list[str]]:
-        dpi = 280 if profile == "accurate" else 200
-        scale = 72.0 / float(dpi)
+        page_w_pt = float(page.rect.width)
+        page_h_pt = float(page.rect.height)
+        native_dpi = audit.get_dominant_scan_native_dpi(page)
+        dpi = audit.compute_effective_render_dpi(page_w_pt, page_h_pt, profile, native_img_dpi=native_dpi)
         pix = page.get_pixmap(dpi=dpi, alpha=False)
         orig_w, orig_h = float(pix.width), float(pix.height)
+        scale_x = page_w_pt / orig_w if orig_w > 0.0 else (72.0 / float(dpi))
+        scale_y = page_h_pt / orig_h if orig_h > 0.0 else (72.0 / float(dpi))
         img_rgb = self._Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         img_np = self._np.array(img_rgb)
 
@@ -928,8 +1035,6 @@ class _RealOpticalEngine:
             work_parsed = initial_parsed
 
         work_w, work_h = work_img.width, work_img.height
-        page_w_pt = float(page.rect.width)
-        page_h_pt = float(page.rect.height)
 
         crops_meta: list[tuple[tuple[float, float], Any, list[float], list[list[float]], float]] = []
         for pts_raw, cls_ang, cls_score in work_parsed:
@@ -966,8 +1071,8 @@ class _RealOpticalEngine:
             ]
             quad_pt = [
                 [
-                    round(max(0.0, min(page_w_pt, op[0] * scale)), 2),
-                    round(max(0.0, min(page_h_pt, op[1] * scale)), 2),
+                    round(max(0.0, min(page_w_pt, op[0] * scale_x)), 2),
+                    round(max(0.0, min(page_h_pt, op[1] * scale_y)), 2),
                 ]
                 for op in orig_pts_px
             ]

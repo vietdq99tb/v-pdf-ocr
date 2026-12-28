@@ -82,7 +82,7 @@ def test_license_and_pyproject_metadata_contract() -> None:
     pyproject_data = tomllib.loads(pyproject_raw.decode("utf-8"))
     project = pyproject_data["project"]
     assert project["name"] == "v-pdf-ocr"
-    assert project["version"] == "1.0.0"
+    assert project["version"] == "1.1.0"
     assert project["readme"] == "README.md"
     assert project["requires-python"] == ">=3.11"
 
@@ -176,13 +176,15 @@ def test_bilingual_readme_parity_and_contract_4() -> None:
         # Sibling v-pdf-bookmark handoff
         "https://github.com/vietdq99tb/v-pdf-bookmark",
         "v-pdf-bookmark",
-        # All 6 CLI subcommands
+        # All 6 CLI subcommands + v1.1.0 offline/QA hardening tokens
         "probe",
         "run",
         "export",
         "verify",
         "render-flagged",
         "apply-vision-patch",
+        "--force-ocr",
+        "alignment_audit",
         # Repo layout & test command
         "agents/openai.yaml",
         "pytest",
@@ -403,11 +405,11 @@ def test_release_tag_version_parity_and_sha256_verification(tmp_path: Path) -> N
     """US3 / FR-009 / SC-005: Positive/negative tag parity against pyproject.toml & .sha256 integrity verification."""
     pyproject_path = REPO_ROOT / "pyproject.toml"
 
-    # Positive: v1.0.0 matches pyproject.toml version 1.0.0
-    assert _validate_release_tag_parity("v1.0.0", pyproject_path) == "1.0.0"
+    # Positive: v1.1.0 matches pyproject.toml version 1.1.0
+    assert _validate_release_tag_parity("v1.1.0", pyproject_path) == "1.1.0"
 
     # Negative: mismatched tag versions or invalid tag formats MUST fail fast
-    for bad_tag in ("v1.0.1", "v2.0.0", "1.0.0", "v1.0.0-rc1"):
+    for bad_tag in ("v1.0.0", "v1.1.1", "v2.0.0", "1.1.0", "v1.1.0-rc1"):
         try:
             _validate_release_tag_parity(bad_tag, pyproject_path)
             raise AssertionError(f"Expected tag parity failure for {bad_tag!r}")

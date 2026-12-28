@@ -117,3 +117,87 @@ def test_classify_page_text_health_all_five_modes(tmp_path: Path) -> None:
         mode, enc, _ = vn.classify_page_text_health(d[0])
         assert mode == "corrupt_prior_ocr"
         assert enc is None
+
+
+def test_us2_geometry_anomaly_auto_routing_and_tight_margin_clean(tmp_path: Path) -> None:
+    """T011 (FR-005, SC-004): Full-image scanned pages (>=0.85 coverage) with >12pt overflowing
+    or >=10% out-of-bounds (>6pt) lines auto-route to corrupt_prior_ocr; tight-margin valid pages
+    (<=12pt and <10% lines) remain clean_unicode.
+    """
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    def _build_full_image_page(path: Path, placed_lines: list[tuple[float, float, str, float]]) -> Path:
+        doc = pymupdf.open()
+        page = doc.new_page(width=595.0, height=842.0)
+        png = _render_text_to_png_bytes(
+            [(72.0, 90.0, "Nội dung ảnh quét tiếng Việt mẫu", 12.0)],
+            width=595.0,
+            height=842.0,
+            dpi=72,
+        )
+        page.insert_image(page.rect, stream=png)
+        _write_unicode_lines(page, placed_lines, render_mode=3)
+        doc.save(str(path), garbage=4, deflate=True)
+        doc.close()
+        return path
+
+    # 1. Severe overflow (> 700 pt below page bottom) -> corrupt_prior_ocr
+    p_severe = _build_full_image_page(
+        tmp_path / "overflow_700.pdf",
+        [
+            (72.0, 90.0, "Dòng bình thường nằm trong khung trang tiếng Việt", 12.0),
+            (72.0, 1580.0, "Dòng OCR ẩn tràn xa hơn bảy trăm điểm ngoài khung trang", 12.0),
+        ],
+    )
+    with pymupdf.open(str(p_severe)) as d:
+        mode, enc, metrics, lines = vn.classify_page_text_health_with_lines(d[0])
+        assert len(lines) == 2
+        assert metrics["full_image_coverage"] >= 0.85
+        assert metrics["max_overflow_pt"] > 700.0
+        assert metrics["out_of_bounds_lines"] >= 1
+        assert metrics["geometry_anomaly"] is True
+        assert mode == "corrupt_prior_ocr"
+        assert enc is None
+
+    # 2. Ratio overflow: 1 of 4 lines (25% >= 10%) overflows by ~8pt (<= 12pt) -> corrupt_prior_ocr
+    p_ratio = _build_full_image_page(
+        tmp_path / "overflow_ratio.pdf",
+        [
+            (72.0, 90.0, "Dòng một nằm gọn trong trang tiếng Việt", 12.0),
+            (72.0, 120.0, "Dòng hai nằm gọn trong trang tiếng Việt", 12.0),
+            (72.0, 150.0, "Dòng ba nằm gọn trong trang tiếng Việt", 12.0),
+            (-8.0, 180.0, "Dòng bốn lệch nhẹ ra ngoài biên trái tám điểm", 12.0),
+        ],
+    )
+    with pymupdf.open(str(p_ratio)) as d:
+        mode, _enc, metrics = vn.classify_page_text_health(d[0])
+        assert 6.0 < metrics["max_overflow_pt"] <= 12.0
+        assert metrics["out_of_bounds_lines"] == 1
+        assert metrics["geometry_anomaly"] is True
+        assert mode == "corrupt_prior_ocr"
+
+    # 3. Tight-margin valid page: 12 lines, only 1 line (8.3% < 10%) overflows by ~8pt (<= 12pt) -> clean_unicode
+    tight_lines = [(72.0, 60.0 + i * 24.0, f"Dòng hợp lệ số {i + 1} nằm trong khung trang", 11.0) for i in range(11)]
+    tight_lines.append((-8.0, 60.0 + 11 * 24.0, "Dòng sát lề trái tám điểm hợp lệ", 11.0))
+    p_tight = _build_full_image_page(tmp_path / "tight_margin_valid.pdf", tight_lines)
+    with pymupdf.open(str(p_tight)) as d:
+        mode, _enc, metrics = vn.classify_page_text_health(d[0])
+        assert metrics["full_image_coverage"] >= 0.85
+        assert metrics["max_overflow_pt"] <= 12.0
+        assert metrics["out_of_bounds_lines"] <= 1
+        assert metrics["geometry_anomaly"] is False
+        assert mode == "clean_unicode"
+
+    # 4. Born-digital page (no full-page image) with overflow stays clean_unicode
+    doc = pymupdf.open()
+    page = doc.new_page(width=595.0, height=842.0)
+    _write_unicode_lines(page, [(72.0, 90.0, "Văn bản gốc số", 12.0), (72.0, 1200.0, "Ghi chú ngoài khung", 12.0)])
+    p_digital = tmp_path / "digital_overflow.pdf"
+    doc.save(str(p_digital))
+    doc.close()
+    with pymupdf.open(str(p_digital)) as d:
+        mode, _enc, metrics = vn.classify_page_text_health(d[0])
+        assert metrics["full_image_coverage"] < 0.85
+        assert metrics["geometry_anomaly"] is False
+        assert mode == "clean_unicode"
+
