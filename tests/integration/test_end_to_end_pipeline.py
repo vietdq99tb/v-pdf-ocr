@@ -1837,6 +1837,123 @@ def test_us2_v130_worker_crop_padding_1024_width_and_column_cleaned_cache(
     assert all((c[3] - c[1]) > int(round((842.0 * 173.0 / 72.0) * 0.02)) + 4 for c in rec_crops)
 
 
+def test_t024_non_ocr_cache_entries_persist_two_column_order(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """T024 (FR-001): _populate_non_ocr_cache_entries() MUST apply vn.assign_columns_and_order()
+    on non-blank clean_unicode and legacy_vn pages before saving PageCacheEntry JSON to disk,
+    persisting accurate column_index (0/1/2) and strict reading order (0 -> Column 1 -> Column 2).
+    """
+    from conftest import _write_unicode_lines
+
+    pw, ph = 595.0, 842.0
+    src_pdf = tmp_path / "non_ocr_two_col.pdf"
+    doc = pymupdf.open()
+
+    # Page 1: 2-column clean_unicode page written in interleaved left/right order,
+    # with a full-width top header (in top 12% chrome band) written LAST to prove reordering.
+    p1 = doc.new_page(width=pw, height=ph)
+    clean_interleaved = [
+        (45.0, 160.0, "Cột trái dòng 1 văn bản", 11.0),
+        (325.0, 160.0, "Cột phải dòng 1 văn bản", 11.0),
+        (45.0, 185.0, "Cột trái dòng 2 tiếp nối", 11.0),
+        (325.0, 185.0, "Cột phải dòng 2 tiếp nối", 11.0),
+        (45.0, 210.0, "Cột trái dòng 3 giải thích", 11.0),
+        (325.0, 210.0, "Cột phải dòng 3 giải thích", 11.0),
+        (45.0, 235.0, "Cột trái dòng 4 kết thúc", 11.0),
+        (325.0, 235.0, "Cột phải dòng 4 kết thúc", 11.0),
+        (70.0, 68.0, "CHƯƠNG 1: TÀI LIỆU HAI CỘT CHUẨN UNICODE NFC TIẾNG VIỆT", 12.0),
+    ]
+    for item in clean_interleaved:
+        _write_unicode_lines(p1, [item])
+
+    # Page 2: 2-column legacy_vn (TCVN3 /.VnTime) page written in interleaved left/right order,
+    # with a full-width top header written LAST.
+    p2 = doc.new_page(width=pw, height=ph)
+    legacy_interleaved = [
+        (45.0, 160.0, "C\xe9t tr\xb8i d\xdfng 1 b\xb8o c\xb8o"),
+        (325.0, 160.0, "C\xe9t ph\xb6i d\xdfng 1 n\xe9i dung"),
+        (45.0, 185.0, "C\xe9t tr\xb8i d\xdfng 2 t\xe6ng h\xee\x70"),
+        (325.0, 185.0, "C\xe9t ph\xb6i d\xdfng 2 gi\xb8o tr\xd7nh"),
+        (45.0, 210.0, "C\xe9t tr\xb8i d\xdfng 3 \xae\xb8nh gi\xb8"),
+        (325.0, 210.0, "C\xe9t ph\xb6i d\xdfng 3 nguy\xaan t\xbe\x63"),
+        (45.0, 235.0, "C\xe9t tr\xb8i d\xdfng 4 ti\xd5ng Vi\xd6t"),
+        (325.0, 235.0, "C\xe9t ph\xb6i d\xdfng 4 d\xf7 li\xd6u"),
+        (70.0, 68.0, "B\xb8o c\xb8o t\xe6ng h\xee\x70 c\xac s\xeb \xae\xb8nh gi\xb8 gi\xb8o tr\xd7nh ti\xd5ng Vi\xd6t hai c\xe9t"),
+    ]
+    for x, y, raw_tcvn3 in legacy_interleaved:
+        p2.insert_text((x, y), raw_tcvn3, fontname="helv", fontsize=11.0)
+    for f_info in p2.get_fonts(full=True):
+        doc.xref_set_key(f_info[0], "BaseFont", "/.VnTime")
+
+    doc.save(str(src_pdf), garbage=4, deflate=True)
+    doc.close()
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    res = _run_vpdf_cli(["run", "--pdf", str(src_pdf), "--format", "md"], env_extra=env)
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    receipt = json.loads(res.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "PASS"
+    assert receipt["newly_ocred_pages"] == 0
+    assert receipt["routing_counts"]["clean_unicode"] == 1
+    assert receipt["routing_counts"]["legacy_vn"] == 1
+
+    sha16 = cs.sha256_file(src_pdf)[:16]
+    cdir = isolated_vpdf_env["cache_dir"] / f"{sha16}_balanced"
+
+    # Verify Page 1 (clean_unicode) persisted PageCacheEntry JSON
+    entry1 = cs.load_page_cache_entry(cdir, 1)
+    assert entry1 is not None
+    validate_against_schema(entry1, "PageCacheEntry")
+    assert entry1["routing_mode"] == "clean_unicode"
+    lines1 = entry1["lines"]
+    assert [ln["column_index"] for ln in lines1] == [0, 1, 1, 1, 1, 2, 2, 2, 2], (
+        f"Expected persisted column_index [0, 1..1, 2..2], got {[ln['column_index'] for ln in lines1]}"
+    )
+    texts1 = [ln["text_nfc"] for ln in lines1]
+    assert texts1 == [
+        "CHƯƠNG 1: TÀI LIỆU HAI CỘT CHUẨN UNICODE NFC TIẾNG VIỆT",
+        "Cột trái dòng 1 văn bản",
+        "Cột trái dòng 2 tiếp nối",
+        "Cột trái dòng 3 giải thích",
+        "Cột trái dòng 4 kết thúc",
+        "Cột phải dòng 1 văn bản",
+        "Cột phải dòng 2 tiếp nối",
+        "Cột phải dòng 3 giải thích",
+        "Cột phải dòng 4 kết thúc",
+    ]
+
+    # Verify Page 2 (legacy_vn TCVN3) persisted PageCacheEntry JSON
+    entry2 = cs.load_page_cache_entry(cdir, 2)
+    assert entry2 is not None
+    validate_against_schema(entry2, "PageCacheEntry")
+    assert entry2["routing_mode"] == "legacy_vn"
+    assert entry2["legacy_encoding"] == "TCVN3"
+    lines2 = entry2["lines"]
+    assert [ln["column_index"] for ln in lines2] == [0, 1, 1, 1, 1, 2, 2, 2, 2], (
+        f"Expected persisted legacy column_index [0, 1..1, 2..2], got {[ln['column_index'] for ln in lines2]}"
+    )
+    texts2 = [ln["text_nfc"] for ln in lines2]
+    assert texts2 == [
+        "Báo cáo tổng hợp cơ sở đánh giá giáo trình tiếng Việt hai cột",
+        "Cột trái dòng 1 báo cáo",
+        "Cột trái dòng 2 tổng hợp",
+        "Cột trái dòng 3 đánh giá",
+        "Cột trái dòng 4 tiếng Việt",
+        "Cột phải dòng 1 nội dung",
+        "Cột phải dòng 2 giáo trình",
+        "Cột phải dòng 3 nguyên tắc",
+        "Cột phải dòng 4 dữ liệu",
+    ]
+
+
+
 
 
 

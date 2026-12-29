@@ -130,6 +130,9 @@ def _populate_non_ocr_cache_entries(
                 lines: list[dict[str, Any]] = []
             else:
                 lines, _ = vn.extract_page_lines_decoded(page)
+                lines = vn.assign_columns_and_order(
+                    lines, float(p_item["width_pt"]), float(p_item["height_pt"])
+                )
 
             entry = {
                 "schema_version": "1.0",

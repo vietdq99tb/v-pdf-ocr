@@ -1009,51 +1009,124 @@ def test_us1_v130_two_stage_hybrid_228_char_roundtrip_and_arial_rejection(
 
 
 def test_us1_v130_single_space_justified_placement_and_ink_hit(tmp_path: Path) -> None:
-    """T005 (FR-004): Justified lines MUST extract 0 duplicate spaces ('  ') while keeping
-    >= 98% word-to-ink alignment hit rate on standard printed pages.
+    """T005 / T025 (FR-004, SC-002): Independently rasterized full-width justified Vietnamese lines
+    (distributing true uncapped raw_gap from x0 to x1, including realistic sparse lines whose raw_gap
+    exceeds sp_w + 0.44 * fs by 1–3 pt, plus a separate ultra-sparse line) MUST extract 0 duplicate
+    spaces ('  ') and 0 U+00A0 while keeping >= 98% word-to-ink alignment hit rate non-circularly.
     """
     import _verifier as verifier
 
     pw, ph = 595.0, 842.0
     resolved = writer.resolve_vietnamese_font_path()
-    # Render 10 realistic justified Vietnamese lines visibly onto a raster page (including sparse gaps)
-    sample_lines = [
-        ("Cây gỗ nhỏ cao khoảng năm mét", [50.0, 80.0, 320.0, 94.0]),
-        ("Lá mọc cách hình bầu dục nhọn", [50.0, 102.0, 320.0, 116.0]),
-        ("Đài có năm thùy nhỏ màu trắng", [50.0, 124.0, 320.0, 138.0]),
-        ("Tràng hợp thành ống ngắn đều", [50.0, 146.0, 320.0, 160.0]),
-        ("Nhụy ngắn hơn cánh hoa rõ rệt", [50.0, 168.0, 320.0, 182.0]),
-        ("Quả mọng hình cầu nhỏ màu đỏ", [50.0, 190.0, 320.0, 204.0]),
-        ("Hạt nhiều góc cạnh màu nâu đậm", [50.0, 212.0, 320.0, 226.0]),
-        ("Sinh thái rừng núi ẩm phía bắc", [50.0, 234.0, 320.0, 248.0]),
-        ("Ra hoa tháng tư đến tháng sáu", [50.0, 256.0, 320.0, 270.0]),
-        ("Bốn từ rất thưa", [50.0, 278.0, 250.0, 292.0]),
-    ]
-    ocr_lines = [
-        {
-            "bbox_pt": bbox,
-            "quad_pt": None,
-            "angle_deg": 0.0,
-            "text_nfc": txt,
-            "confidence": 0.98,
-            "column_index": 0,
-        }
-        for txt, bbox in sample_lines
+    render_font = pymupdf.Font(fontfile=resolved)
+    ascii_font = pymupdf.Font("helv")
+
+    # Normalize the independent renderer's printed font size to realistic proportional book width
+    # across Windows (segoeui.ttf) and Linux CI (DejaVuSans.ttf) without calling writer helpers.
+    fs_line = 14.0
+    probe_ascii = "Cay go nho cao khoang nam met thang"
+    metric_ratio = ascii_font.text_length(probe_ascii, fontsize=fs_line) / max(
+        1.0, render_font.text_length(probe_ascii, fontsize=fs_line)
+    )
+    fs_render_base = max(0.75 * fs_line, min(1.08 * fs_line, fs_line * metric_ratio))
+
+    def _render_independent_justified_page_png(
+        line_specs: list[tuple[str, list[float]]],
+        *,
+        width: float,
+        height: float,
+        dpi: int = 120,
+    ) -> bytes:
+        """Independently typeset full-width justified lines directly with pymupdf.TextWriter
+        (render_mode=0, black ink on white) using exact uncapped raw_gap = (w_t - w_words) / (k - 1).
+        """
+        vec = pymupdf.open()
+        vp = vec.new_page(width=width, height=height)
+        vp.draw_rect(vp.rect, color=None, fill=(1.0, 1.0, 1.0))
+        tw = pymupdf.TextWriter(vp.rect)
+        for txt, bbox in line_specs:
+            words = txt.split()
+            x0, y0, x1, y1 = bbox
+            w_t = x1 - x0
+            h = y1 - y0
+            fs = min(fs_render_base, h * 1.08)
+            word_widths = [render_font.text_length(w, fontsize=fs) for w in words]
+            w_words = sum(word_widths)
+            k = len(words)
+            if k > 1 and (w_words + (k - 1) * 0.25 * fs) > w_t:
+                scale = w_t / (w_words + (k - 1) * 0.25 * fs)
+                fs = max(1.0, fs * scale)
+                word_widths = [render_font.text_length(w, fontsize=fs) for w in words]
+                w_words = sum(word_widths)
+            raw_gap = (w_t - w_words) / (k - 1) if k > 1 else 0.0
+            baseline_y = y1 - 0.15 * h
+            cur_x = x0
+            for idx, (w, w_len) in enumerate(zip(words, word_widths)):
+                tw.append((cur_x, baseline_y), w, font=render_font, fontsize=fs)
+                if idx < k - 1:
+                    cur_x += w_len + raw_gap
+        tw.write_text(vp, render_mode=0, color=(0.0, 0.0, 0.0))
+        png_bytes = vp.get_pixmap(dpi=dpi, alpha=False).tobytes("png")
+        vec.close()
+        return png_bytes
+
+    # Build 10 realistic justified Vietnamese lines across [x0..x1] with explicit target excess
+    # over cap = sp_w + 0.44 * fs: 6 typical justified lines (<= cap) + 4 moderately sparse
+    # justified lines where true uncapped raw_gap exceeds cap by 1.3–2.5 pt (exercising the cap!).
+    sp_w = ascii_font.text_length(" ", fontsize=fs_line)
+    cap_gap = sp_w + 0.44 * fs_line
+
+    raw_spec_inputs: list[tuple[str, float, float]] = [
+        ("Cây gỗ nhỏ cao khoảng năm mét thẳng", 80.0, -2.5),
+        ("Lá mọc cách hình bầu dục nhọn đều", 104.0, -2.0),
+        ("Đài hoa có năm thùy nhỏ màu trắng", 128.0, -1.8),
+        ("Tràng hợp thành ống ngắn đều quanh", 152.0, -1.5),
+        ("Nhụy ngắn hơn cánh hoa rất rõ ràng", 176.0, -1.0),
+        ("Quả mọng hình cầu nhỏ màu đỏ thẫm", 200.0, -0.5),
+        ("Hạt nhiều góc cạnh màu nâu", 224.0, 1.3),
+        ("Sinh thái rừng núi phương bắc", 248.0, 1.7),
+        ("Ra hoa tháng tư khoảng sáu", 272.0, 2.1),
+        ("Cành non mang lông thưa mịn", 296.0, 2.5),
     ]
 
-    # Render visible ink matching the exact justified boxes (render_mode=0) into a rasterized scanned PDF
-    vec = pymupdf.open()
-    vp = vec.new_page(width=pw, height=ph)
-    vp.draw_rect(vp.rect, color=None, fill=(1.0, 1.0, 1.0))
-    writer.embed_invisible_text_lines(vp, ocr_lines, font_path=resolved, render_mode=0)
-    png = vp.get_pixmap(dpi=120, alpha=False).tobytes("png")
-    vec.close()
+    sample_lines: list[tuple[str, list[float]]] = []
+    capped_lines_verified = 0
+    for txt, y0, excess_over_cap in raw_spec_inputs:
+        words = txt.split()
+        k = len(words)
+        w_words_hybrid = sum(writer._hybrid_word_length(w, ascii_font, render_font, fs_line) for w in words)
+        target_raw_gap = cap_gap + excess_over_cap
+        w_t = w_words_hybrid + (k - 1) * target_raw_gap
+        x0 = 50.0
+        x1 = round(x0 + w_t, 2)
+        sample_lines.append((txt, [x0, y0, x1, y0 + fs_line]))
+
+        hybrid_raw_gap = (x1 - x0 - w_words_hybrid) / (k - 1)
+        if excess_over_cap > 0.0:
+            assert 1.0 <= (hybrid_raw_gap - cap_gap) <= 3.0, (
+                f"Line {txt!r} expected raw_gap excess in [1, 3] pt, got {hybrid_raw_gap - cap_gap:.2f} pt"
+            )
+            capped_lines_verified += 1
+    assert capped_lines_verified == 4
+
+    # Separate ultra-sparse justified line on Page 2 (raw_gap >> cap) verified for 0 "  " extraction
+    ultra_sparse_lines: list[tuple[str, list[float]]] = [
+        ("Bốn từ rất thưa", [50.0, 120.0, 260.0, 134.0]),
+    ]
+    sparse_words = ultra_sparse_lines[0][0].split()
+    sparse_w_words = sum(render_font.text_length(w, fontsize=fs_render_base) for w in sparse_words)
+    assert ((210.0 - sparse_w_words) / (len(sparse_words) - 1)) > cap_gap + 15.0
+
+    png_page1 = _render_independent_justified_page_png(sample_lines, width=pw, height=ph, dpi=120)
+    png_page2 = _render_independent_justified_page_png(ultra_sparse_lines, width=pw, height=ph, dpi=120)
 
     scan_pdf = tmp_path / "justified_scan.pdf"
     out_pdf = tmp_path / "justified_scan_ocr.pdf"
     with pymupdf.open() as d:
-        p = d.new_page(width=pw, height=ph)
-        p.insert_image(p.rect, stream=png)
+        p1 = d.new_page(width=pw, height=ph)
+        p1.insert_image(p1.rect, stream=png_page1)
+        p2 = d.new_page(width=pw, height=ph)
+        p2.insert_image(p2.rect, stream=png_page2)
         d.save(str(scan_pdf), garbage=4, deflate=True)
 
     src_sha = cs.sha256_file(scan_pdf)
@@ -1069,28 +1142,94 @@ def test_us1_v130_single_space_justified_placement_and_ink_hit(tmp_path: Path) -
             "height_pt": ph,
             "rotation_deg": 0,
             "is_2up_spread": False,
-            "lines": ocr_lines,
+            "lines": [
+                {
+                    "bbox_pt": bbox,
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": txt,
+                    "confidence": 0.98,
+                    "column_index": 0,
+                }
+                for txt, bbox in sample_lines
+            ],
             "mean_confidence": 0.98,
             "complexity_flags": [],
             "vision_override": None,
             "updated_at_utc": cs.utc_now_iso(),
-        }
+        },
+        2: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "accurate",
+            "page_num": 2,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": pw,
+            "height_pt": ph,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": [
+                {
+                    "bbox_pt": bbox,
+                    "quad_pt": None,
+                    "angle_deg": 0.0,
+                    "text_nfc": txt,
+                    "confidence": 0.98,
+                    "column_index": 0,
+                }
+                for txt, bbox in ultra_sparse_lines
+            ],
+            "mean_confidence": 0.98,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
     }
     writer.write_searchable_pdf(scan_pdf, out_pdf, entries, font_path=resolved)
 
     with pymupdf.open(str(out_pdf)) as doc:
-        page = doc[0]
-        extracted = page.get_text("text")
-        assert "  " not in extracted, f"Duplicate space found in justified extraction:\n{extracted!r}"
-        assert "\u00a0" not in extracted
+        # Page 1: realistic full-width justified lines (including 1–3 pt excess over cap)
+        page1 = doc[0]
+        extracted1 = page1.get_text("text")
+        assert "  " not in extracted1, f"Duplicate space found in justified extraction:\n{extracted1!r}"
+        assert "\u00a0" not in extracted1
+        assert unicodedata.is_normalized("NFC", extracted1)
         for txt, _bbox in sample_lines:
-            assert txt in extracted
+            assert txt in extracted1
 
-        # Verify ink alignment >= 98% across all words
-        words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
-        hits, eligible = verifier._page_words_core_ink_stats(page, words)
-        assert eligible >= 40
-        assert (hits / eligible) >= 0.98, f"Expected >= 98% ink hit, got {hits}/{eligible} ({hits/eligible:.4f})"
+        words1 = page1.get_text("words", clip=pymupdf.INFINITE_RECT())
+        # Non-circularity check: confirm raster ink on the sparsest Page 1 line (y=296..310)
+        # reaches flush to x1 (uncapped), while the writer's rightmost placed word stops left of x1 (capped).
+        gray72 = page1.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+        last_x0, last_y0, last_x1, last_y1 = sample_lines[-1][1]
+        dark_xs = [
+            x
+            for y in range(int(last_y0), int(last_y1) + 2)
+            for x in range(int(last_x0), gray72.width)
+            if gray72.samples[y * gray72.width + x] < 200
+        ]
+        assert dark_xs and abs(max(dark_xs) - last_x1) <= 4.0, (
+            f"Expected uncapped justified raster ink reaching x1={last_x1:.1f}, got max_x={max(dark_xs) if dark_xs else None}"
+        )
+        last_line_words = [w for w in words1 if w[1] >= last_y0 - 4.0]
+        assert max(w[2] for w in last_line_words) <= last_x1 - 5.0, (
+            "Expected capped writer placement to sit noticeably left of uncapped x1"
+        )
+
+        hits, eligible = verifier._page_words_core_ink_stats(page1, words1)
+        assert eligible >= 60
+        assert (hits / eligible) >= 0.98, (
+            f"Expected >= 98% ink hit against independently justified ink, got {hits}/{eligible} ({hits/eligible:.4f})"
+        )
+
+        # Page 2: ultra-sparse justified line MUST extract with 0 duplicate spaces & 0 NBSP
+        page2 = doc[1]
+        extracted2 = page2.get_text("text")
+        assert "  " not in extracted2, f"Duplicate space found in ultra-sparse extraction:\n{extracted2!r}"
+        assert "\u00a0" not in extracted2
+        assert unicodedata.is_normalized("NFC", extracted2)
+        assert "Bốn từ rất thưa" in extracted2
 
 
 def test_us1_v130_legacy_cache_export_repair_in_pdf_layer_writer(tmp_path: Path) -> None:
