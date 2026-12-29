@@ -367,6 +367,60 @@ def page_full_image_coverage(page: pymupdf.Page) -> float:
     return cov
 
 
+def _compute_invisible_text_stats(page: pymupdf.Page) -> tuple[int, int, float]:
+    """Inspect page.get_texttrace() to count invisible (type == 3 or opacity <= 0.01) vs total non-ws chars."""
+    inv_chars = 0
+    total_chars = 0
+    try:
+        traces = page.get_texttrace() or []
+    except Exception:
+        return 0, 0, 0.0
+
+    for t in traces:
+        if not isinstance(t, dict):
+            continue
+        raw_type = t.get("type", 0)
+        raw_opacity = t.get("opacity", 1.0)
+        try:
+            t_type = 0 if raw_type is None else int(raw_type)
+        except (TypeError, ValueError):
+            t_type = 0
+        try:
+            t_opacity = 1.0 if raw_opacity is None else float(raw_opacity)
+        except (TypeError, ValueError):
+            t_opacity = 1.0
+        is_inv = (t_type == 3) or (t_opacity <= 0.01)
+
+        for ch_entry in t.get("chars", ()) or ():
+            if not ch_entry:
+                continue
+            try:
+                cp = int(ch_entry[0])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 0 < cp <= 0x10FFFF and not chr(cp).isspace():
+                total_chars += 1
+                if is_inv:
+                    inv_chars += 1
+
+    ratio = round(inv_chars / total_chars, 4) if total_chars > 0 else 0.0
+    return inv_chars, total_chars, ratio
+
+
+def is_page_invisible_prior_ocr(
+    page: pymupdf.Page,
+    *,
+    min_coverage: float = 0.85,
+) -> bool:
+    """Return True iff page has full-image coverage >= min_coverage, >= 6 traced non-ws chars,
+    and >= 90% invisible text characters (render_mode=3 or opacity <= 0.01).
+    """
+    if page_full_image_coverage(page) < min_coverage:
+        return False
+    _inv, total_chars, ratio = _compute_invisible_text_stats(page)
+    return bool(total_chars >= 6 and ratio >= 0.90)
+
+
 def _page_missing_tounicode_identity_count(page: pymupdf.Page) -> int:
     doc = page.parent
     if doc is None:
@@ -507,6 +561,12 @@ def classify_page_text_health_with_lines(
     oob_lines, max_overflow_pt, geometry_anomaly = _compute_page_geometry_metrics(
         page.rect, dom_img_rect, img_cov, lines
     )
+    if img_cov >= 0.85 and non_ws_chars >= 6:
+        _inv_chars, traced_total, invisible_text_ratio = _compute_invisible_text_stats(page)
+        is_invisible_text_layer = bool(traced_total > 0 and invisible_text_ratio >= 0.90)
+    else:
+        invisible_text_ratio = 0.0
+        is_invisible_text_layer = False
 
     metrics: dict[str, Any] = {
         "char_count": non_ws_chars,
@@ -519,6 +579,8 @@ def classify_page_text_health_with_lines(
         "out_of_bounds_lines": oob_lines,
         "max_overflow_pt": max_overflow_pt,
         "geometry_anomaly": geometry_anomaly,
+        "invisible_text_ratio": invisible_text_ratio,
+        "is_invisible_text_layer": is_invisible_text_layer,
     }
 
     if legacy_counts and non_ws_chars >= 5:

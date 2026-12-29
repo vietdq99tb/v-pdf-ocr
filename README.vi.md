@@ -18,7 +18,7 @@ Mọi trang đều được phân loại độc lập ngay trong bước khảo 
 - **`clean_unicode`**: Trang Unicode gốc điện tử được giữ nguyên 100% trong Searchable PDF (`0s` OCR) và lưu thẳng văn bản vào bộ nhớ đệm để xuất Markdown/Text tức thì.
 - **`legacy_vn` (`TCVN3` / `VNI-Windows`)**: Giải mã trực tiếp theo từng span các phông `.Vn*` (kể cả chữ hoa `.Vn*H`) và `VNI-*` sang **Unicode NFC dựng sẵn (`U+1EA0–U+1EF9`)** ngay trong bộ nhớ mà không cần OCR quang học.
 - **`scanned_image`**: Trang ảnh quét được kết xuất và nhận dạng ngoại tuyến qua nhánh worker cô lập (`RapidOCR` DBNet + `VietOCR`).
-- **`corrupt_prior_ocr`**: Lớp chữ OCR ẩn bị lỗi (`\ufffd`, hỏng bảng mã CID/ToUnicode) **và** trang ảnh quét (`>= 85%` diện tích) có lớp chữ cũ tràn biên nghiêm trọng (`> 12 pt` hoặc `>= 10%` dòng tràn `> 6 pt`) tự động được gắn cờ và gỡ sạch toàn vùng mở rộng (`page.rect | cropbox | mediabox | toàn bộ bbox chữ` `+ 8.0 pt`, `clip=INFINITE_RECT()`) bằng quy tắc bôi đen chỉ xóa chữ bắt buộc `fill=False` (`PDF_REDACT_IMAGE_NONE`, `PDF_REDACT_LINE_ART_NONE`) trước khi OCR lại — tuyệt đối không tô trắng đè ảnh quét hay con dấu đỏ. Truyền `--force-ocr` vào `probe`/`run` để chủ động OCR lại cả trang `clean_unicode`/`legacy_vn` (bỏ qua cache cũ không phải OCR nhưng vẫn resume trang đã OCR và giữ nguyên cổng `/Sig` & `--confirm-heavy`).
+- **`corrupt_prior_ocr`**: Lớp chữ OCR ẩn bị lỗi (`\ufffd`, hỏng bảng mã CID/ToUnicode), trang ảnh quét tràn biên cục bộ (`> 12 pt` hoặc `>= 10%` dòng tràn `> 6 pt`), **và** lớp chữ OCR ẩn bị lệch có hệ thống trên toàn sách (`ProbeReport.prior_ocr_misaligned_layer = true`, tự động phát hiện ngay trong `probe` mặc định qua Tín hiệu A lan truyền tràn biên hoặc Tín hiệu B lấy mẫu phân tầng `<= 12` trang `96 DPI` với khớp mực `< 0.65` / độ lẹm khoảng trắng nội dòng `> max(18 pt, 1.5%` bề rộng trang`)`) tự động được nâng cấp và gỡ sạch toàn vùng mở rộng (`page.rect | cropbox | mediabox | toàn bộ bbox chữ` `+ 8.0 pt`, `clip=INFINITE_RECT()`) bằng quy tắc bôi đen chỉ xóa chữ bắt buộc `fill=False` (`PDF_REDACT_IMAGE_NONE`, `PDF_REDACT_LINE_ART_NONE`) trước khi OCR lại — tuyệt đối không tô trắng đè ảnh quét hay con dấu đỏ, và giữ nguyên 100% trang chữ điện tử hiển thị (`render_mode=0`) cùng Searchable PDF căn khớp chuẩn ở trạng thái `clean_unicode`. Truyền `--force-ocr` vào `probe`/`run` để chủ động OCR lại cả trang `clean_unicode`/`legacy_vn` (bỏ qua cache cũ không phải OCR nhưng vẫn resume trang đã OCR và giữ nguyên cổng `/Sig` & `--confirm-heavy`).
 - **`blank`**: Trang trắng được giữ nguyên trạng mà không gây báo lỗi giả khi kiểm định.
 
 ### 2. Searchable PDF chuẩn dấu tiếng Việt & Markdown/Text đúng thứ tự đọc
@@ -39,7 +39,7 @@ Mọi trang đều được phân loại độc lập ngay trong bước khảo 
 ### 5. Tối ưu Phần cứng & Xử lý Lô nhỏ (`2–5` tệp)
 - **CLI điều phối nhẹ + Worker ML cô lập**: `scripts/vpdf_ocr.py` chạy trực tiếp trên Python máy chủ (`pymupdf>=1.24`), chỉ gọi worker nặng `uv run --python 3.12 scripts/ocr_engine_worker.py` khi cần OCR quang học (`balanced` = `vgg_seq2seq`, `accurate` = `vgg_transformer`).
 - **Tối ưu GTX 1660 SUPER CUDA `float32`, tự hạ lô OOM & dự phòng CPU**: Chạy micro-batch `torch.inference_mode()` CUDA `float32` theo tỷ lệ khung (`~350 ms` / 24 dòng, `< 700 MB` VRAM trên Turing `sm_75`, tắt tường minh `bfloat16`, FlashAttention-2 và `fp16` autocast bên trong `VietOCR` để tránh lỗi assert GRU `Seq2Seq` và tràn dưới `NaN` của `LayerNorm` `1e-12`), tự động chia đôi kích thước lô khi gặp CUDA OOM (`24 -> 12 -> 6 -> 3 -> 1`) và chuyển mượt về **CPU** mà không đánh rơi bất kỳ dòng chữ nào.
-- **Render DPI thích ứng cho trang khổ lớn, ETA theo diện tích & `probe` nhanh**: Giữ nguyên `200`/`280 DPI` trên khổ A4 nhưng tự giới hạn trang khổ lớn `1 px = 1 pt` (`2800`/`3500 px` cạnh dài, `1.15×` DPI ảnh gốc, sàn `96 DPI`) kèm ánh xạ chính xác `(scale_x, scale_y)`, ETA tỷ lệ theo diện tích render trong `ProbeReport.estimates`, giải mã 1 lượt (`single-pass`) trong `probe`, bỏ quét `2-up` trên trang dọc và tối ưu kiểm toán Layer-4 `/Sig`.
+- **Render DPI thích ứng cho trang khổ lớn, ETA hiệu chỉnh `"cuda"` & mật độ dòng, `probe` nhanh**: Giữ nguyên `200`/`280 DPI` trên khổ A4 nhưng tự giới hạn trang khổ lớn `1 px = 1 pt` (`2800`/`3500 px` cạnh dài, `1.15×` DPI ảnh gốc, sàn `96 DPI`) kèm ánh xạ chính xác `(scale_x, scale_y)`. `ProbeReport.estimates` báo nhãn thiết bị chuẩn `"cuda"` / `"cpu"` và tính ETA theo cả diện tích render lẫn hệ số mật độ dòng giới hạn (`1.0×–2.5×` khi mật độ dòng cũ vượt `45` dòng/trang, kẹp tổng `[0.5, 15.0]`), cùng giải mã 1 lượt (`single-pass`), bỏ quét `2-up` trên trang dọc và tối ưu kiểm toán Layer-4 `/Sig`.
 - **Xử lý lô nhỏ tuần tự (`2–5` tệp)**: Chạy lần lượt `2–5` tệp PDF qua đầy đủ cổng an toàn và `VerificationReceipt == PASS`, trả bảng tổng kết trạng thái từng tệp (từ chối lịch sự yêu cầu `> 5` tệp hoặc chạy daemon theo dõi thư mục).
 
 ---
@@ -96,14 +96,15 @@ python3 ~/.gemini/config/skills/v-pdf-ocr/scripts/vpdf_ocr.py --help
 
 ## Tham chiếu CLI (`scripts/vpdf_ocr.py`)
 
-Mọi lệnh con xuất JSON UTF-8 không BOM ra `stdout` (tiến độ dạng JSON 1 dòng ra `stderr`) cùng mã thoát xác định:
+Mọi lệnh con xuất JSON UTF-8 không BOM có gắn `tool_version` (`1.2.0`) ra `stdout` (tiến độ dạng JSON 1 dòng ra `stderr`) cùng mã thoát xác định. Truyền cờ gốc `--version` (`-V`) để in JSON `CliVersionInfo` (`Exit Code 0`):
 
-| Lệnh con | Chức năng |
+| Lệnh con / Cờ | Chức năng |
 | :--- | :--- |
-| `probe` | Khảo sát chỉ đọc (`ProbeReport`): kiểm tra `/Sig` 3 tầng, mật khẩu/quyền sửa, phân loại 5 trạng thái từng trang, trạng thái cache, thiết bị GPU/CPU, ước tính thời gian và cờ `one_shot_eligible`. |
-| `run` | Chạy OCR khôi phục theo từng chặng (`--format pdf\|md\|txt\|both`, `--profile balanced\|accurate`, `--chunk-size`, `--force-ocr`, `--confirm-heavy`, `--in-place`, `--deskew`, `--split-2up`) kèm kiểm định bắt buộc `VerificationReceipt`. |
+| `--version` / `-V` | Xuất JSON `CliVersionInfo` (`{"schema_version": "1.0", "tool": "v-pdf-ocr", "tool_version": "1.2.0"}`) và thoát `0` trước bước kiểm tra lệnh con. |
+| `probe` | Khảo sát chỉ đọc (`ProbeReport` + `tool_version`): kiểm tra `/Sig` 3 tầng, mật khẩu/quyền sửa, phân loại 5 trạng thái từng trang, tự động phát hiện lớp OCR ẩn lệch toàn sách (`prior_ocr_misaligned_layer`), trạng thái cache, thiết bị `"cuda"`/`"cpu"`, ước tính thời gian theo diện tích + mật độ dòng và cờ `one_shot_eligible`. |
+| `run` | Chạy OCR khôi phục theo từng chặng (`--format pdf\|md\|txt\|both`, `--profile balanced\|accurate`, `--chunk-size`, `--force-ocr`, `--confirm-heavy`, `--in-place`, `--deskew`, `--split-2up`) kèm kiểm định bắt buộc `VerificationReceipt` (tự động bóc lớp chữ ẩn cũ khi `prior_ocr_misaligned_layer == true`). |
 | `export` | Xuất định dạng đầu ra tức thì (`0s` OCR lại) từ `%LOCALAPPDATA%\v-pdf-ocr\cache\` sang `pdf`, `md`, `txt`, hoặc `both` (`pdf + md`). |
-| `verify` | Kiểm toán hậu kiểm `VerificationReceipt` kiểm tra khả năng mở tệp, bất biến số trang, độ sạch Unicode NFC, khả năng trích xuất chữ tìm kiếm, không bỏ sót trang âm thầm và `alignment_audit` (hộp chữ toàn tài liệu + mẫu `<= 16` trang `96 DPI` `word_core_ink_hit_rate`). |
+| `verify` | Kiểm toán hậu kiểm `VerificationReceipt` (`tool_version`) kiểm tra khả năng mở tệp, bất biến số trang, độ sạch Unicode NFC, khả năng trích xuất chữ tìm kiếm, không bỏ sót trang âm thầm và `alignment_audit` (hộp chữ toàn tài liệu + mẫu phân tầng `<= 16` trang `96 DPI` gồm `word_core_ink_hit_rate` và `min_page_ink_hit_rate` cho cả trang mới OCR lẫn trang ảnh `clean_unicode` mang lớp OCR ẩn giữ lại; báo lỗi `Exit Code 6` nếu `word_core_ink_hit_rate < 0.60` hoặc `min_page_ink_hit_rate < 0.65`). |
 | `render-flagged` | Kết xuất ảnh PNG (`180–200 DPI`) cho các trang bị gắn cờ đã được người dùng duyệt, giới hạn tuyệt đối bên trong `%TEMP%\v-pdf-ocr\<sha256_8>\vision_staging\`. |
 | `apply-vision-patch` | Xác thực `VisionPatchDocument` (khớp `doc_sha256_16`), hợp nhất bản vá Vision vào cache, tái xuất `.md`/`.txt` (`--re-export md\|txt\|both`), kiểm định `PASS` và dọn sạch ảnh tạm. |
 
@@ -130,7 +131,7 @@ v-pdf-ocr/
 ├── LICENSE                            # Giấy phép MIT (Copyright (c) 2026 vietdq99tb)
 ├── README.md                          # Tài liệu chính tiếng Anh
 ├── README.vi.md                       # Tài liệu đầy đủ tiếng Việt
-├── pyproject.toml                     # Cấu hình phụ thuộc cốt lõi & kiểm thử (v1.1.0)
+├── pyproject.toml                     # Cấu hình phụ thuộc cốt lõi & kiểm thử (v1.2.0)
 ├── .gitattributes                     # Quy tắc chuẩn hóa LF & tệp nhị phân
 ├── .gitignore                         # Quy tắc vệ sinh cây Git công khai
 ├── .github/

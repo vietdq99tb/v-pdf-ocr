@@ -201,3 +201,120 @@ def test_us2_geometry_anomaly_auto_routing_and_tight_margin_clean(tmp_path: Path
         assert metrics["geometry_anomaly"] is False
         assert mode == "clean_unicode"
 
+
+def test_us1_v120_invisible_prior_ocr_vs_visible_full_bleed_and_texttrace_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T006 (FR-001): Distinguish full-image (>=0.85) invisible prior-OCR overlays (type==3 or
+    opacity<=0.01, >=90% invisible chars) from born-digital visible text (render_mode=0) over
+    full-bleed images, and skip get_texttrace() when full_image_coverage < 0.85 or char_count < 6.
+    """
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    bg_png = _render_text_to_png_bytes(
+        [(72.0, 100.0, "Nội dung nền ảnh quét tiếng Việt mẫu", 12.0)],
+        width=595.0,
+        height=842.0,
+        dpi=72,
+    )
+
+    # 1. Full-image page with render_mode=3 invisible prior-OCR text -> is_invisible_text_layer True
+    p_inv = tmp_path / "full_img_invisible_ocr.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=595.0, height=842.0)
+        page.insert_image(page.rect, stream=bg_png)
+        _write_unicode_lines(
+            page,
+            [(72.0, 100.0, "Lớp chữ OCR ẩn render mode ba tiếng Việt", 12.0)],
+            render_mode=3,
+        )
+        doc.save(str(p_inv), garbage=4, deflate=True)
+
+    with pymupdf.open(str(p_inv)) as doc:
+        mode, enc, metrics, _lines = vn.classify_page_text_health_with_lines(doc[0])
+        assert mode == "clean_unicode"
+        assert enc is None
+        assert metrics["full_image_coverage"] >= 0.85
+        assert metrics["invisible_text_ratio"] >= 0.90
+        assert metrics["is_invisible_text_layer"] is True
+        assert vn.is_page_invisible_prior_ocr(doc[0]) is True
+
+    # 2. Full-image page with opacity<=0.01 invisible overlay -> is_invisible_text_layer True
+    p_op0 = tmp_path / "full_img_opacity_zero.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=595.0, height=842.0)
+        page.insert_image(page.rect, stream=bg_png)
+        tw = pymupdf.TextWriter(page.rect)
+        tw.append((72.0, 100.0), "OpacityZeroHiddenPriorOcrLayer", font=pymupdf.Font("helv"), fontsize=12.0)
+        tw.write_text(page, render_mode=0, opacity=0.0)
+        doc.save(str(p_op0), garbage=4, deflate=True)
+
+    with pymupdf.open(str(p_op0)) as doc:
+        _m, _e, metrics, _l = vn.classify_page_text_health_with_lines(doc[0])
+        assert metrics["full_image_coverage"] >= 0.85
+        assert metrics["invisible_text_ratio"] >= 0.90
+        assert metrics["is_invisible_text_layer"] is True
+        assert vn.is_page_invisible_prior_ocr(doc[0]) is True
+
+    # 3. Born-digital visible vector text (render_mode=0) over >=85% full-bleed background image -> False
+    p_vis_bg = tmp_path / "born_digital_full_bleed.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=595.0, height=842.0)
+        page.insert_image(page.rect, stream=bg_png)
+        _write_unicode_lines(
+            page,
+            [(72.0, 200.0, "Tiêu đề bìa sách điện tử hiển thị trực tiếp trên ảnh nền", 14.0)],
+            render_mode=0,
+        )
+        doc.save(str(p_vis_bg), garbage=4, deflate=True)
+
+    with pymupdf.open(str(p_vis_bg)) as doc:
+        mode, _enc, metrics, _lines = vn.classify_page_text_health_with_lines(doc[0])
+        assert mode == "clean_unicode"
+        assert metrics["full_image_coverage"] >= 0.85
+        assert metrics["invisible_text_ratio"] == 0.0
+        assert metrics["is_invisible_text_layer"] is False
+        assert vn.is_page_invisible_prior_ocr(doc[0]) is False
+
+    # 4. Mixed visible + invisible (<90% invisible) over full-bleed image -> False
+    p_mixed = tmp_path / "full_img_mixed_visibility.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=595.0, height=842.0)
+        page.insert_image(page.rect, stream=bg_png)
+        _write_unicode_lines(
+            page,
+            [(72.0, 100.0, "Chữ hiển thị rõ ràng chiếm nửa trang", 12.0)],
+            render_mode=0,
+        )
+        _write_unicode_lines(
+            page,
+            [(72.0, 140.0, "Chữ ẩn chiếm nửa trang còn lại", 12.0)],
+            render_mode=3,
+        )
+        doc.save(str(p_mixed), garbage=4, deflate=True)
+
+    with pymupdf.open(str(p_mixed)) as doc:
+        _m, _e, metrics, _l = vn.classify_page_text_health_with_lines(doc[0])
+        assert 0.20 < metrics["invisible_text_ratio"] < 0.90
+        assert metrics["is_invisible_text_layer"] is False
+        assert vn.is_page_invisible_prior_ocr(doc[0]) is False
+
+    # 5. Born-digital page without full-bleed image (<0.85) MUST NOT call page.get_texttrace()
+    p_born = make_clean_unicode_pdf(tmp_path / "born_no_img.pdf", pages_text=[["Trang gốc số không có ảnh nền"]])
+    trace_calls = {"n": 0}
+    orig_get_texttrace = pymupdf.Page.get_texttrace
+
+    def _counting_trace(self: pymupdf.Page, *args: object, **kwargs: object) -> object:
+        trace_calls["n"] += 1
+        return orig_get_texttrace(self, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_texttrace", _counting_trace)
+    with pymupdf.open(str(p_born)) as doc:
+        mode, _enc, metrics, _lines = vn.classify_page_text_health_with_lines(doc[0])
+        assert mode == "clean_unicode"
+        assert metrics["invisible_text_ratio"] == 0.0
+        assert metrics["is_invisible_text_layer"] is False
+        assert vn.is_page_invisible_prior_ocr(doc[0]) is False
+        assert trace_calls["n"] == 0
+
+

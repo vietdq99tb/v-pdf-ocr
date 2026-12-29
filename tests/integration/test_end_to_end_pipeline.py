@@ -1401,3 +1401,156 @@ def test_us3_worker_adaptive_dpi_oversize_page_and_exact_scale_backmapping(
     assert abs(by1 - 2050.0 * 0.45) <= 2.0
 
 
+def test_us1_v120_bookwide_auto_promotion_heavy_sig_strip_and_resume_e2e(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """T008 (FR-002, FR-003, SC-001): End-to-end default `run` (WITHOUT --force-ocr) on a
+    34-page scanned book with systematically misaligned hidden prior-OCR (2 overflowing + 32
+    in-bounds shifted pages):
+    - Triggers --confirm-heavy gate (Exit 7) across all 34 promoted pages
+    - Enforces /Sig gate (Exit 4) when digitally signed
+    - Strips old hidden prior-OCR tokens from ALL 34 promoted pages (0 duplicate old tokens)
+    - Persists routing_mode='corrupt_prior_ocr' in cache so resumed runs reuse completed OCR pages.
+    """
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    pw, ph = 595.0, 842.0
+    scan_png = _render_text_to_png_bytes(
+        [
+            (72.0, 90.0, "CHƯƠNG MẪU: NỘI DUNG QUÉT SÁCH THAM KHẢO", 14.0),
+            (72.0, 120.0, "Văn bản tiếng Việt chuẩn dấu ắ ặ ể ỗ ự đ trên trang quét.", 12.0),
+            (72.0, 148.0, "Nội dung bổ sung bảo đảm mật độ mực trên phần đầu trang.", 12.0),
+        ],
+        width=pw,
+        height=ph,
+        dpi=72,
+    )
+
+    book_34 = tmp_path / "misaligned_book_34p.pdf"
+    with pymupdf.open() as doc:
+        for idx in range(34):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=scan_png)
+            if idx < 2:
+                _write_unicode_lines(
+                    page,
+                    [
+                        (72.0, 90.0, f"OLD_MISALIGNED_TOKEN_P{idx + 1}", 12.0),
+                        (72.0, 1320.0, "OLD_OVERFLOW_LINE_OUTSIDE_FRAME", 12.0),
+                    ],
+                    render_mode=3,
+                )
+            else:
+                _write_unicode_lines(
+                    page,
+                    [(72.0, 620.0, f"OLD_MISALIGNED_TOKEN_P{idx + 1} nằm lệch xuống lề dưới", 12.0)],
+                    render_mode=3,
+                )
+        doc.save(str(book_34), garbage=4, deflate=True)
+
+    # 1. Default run WITHOUT --force-ocr and WITHOUT --confirm-heavy -> Exit 7 (34 > 30 promoted pages!)
+    r_heavy = _run_vpdf_cli(["run", "--pdf", str(book_34), "--format", "pdf"], env_extra=env)
+    assert r_heavy.returncode == 7, f"expected 7, got {r_heavy.returncode}: {r_heavy.stdout}"
+    err_heavy = json.loads(r_heavy.stdout)
+    validate_against_schema(err_heavy, "CliErrorEnvelope")
+    assert err_heavy["error_code"] == "HEAVY_OR_SETUP_CONSENT_REQUIRED"
+
+    # 2. Signed misaligned book -> Exit 4 (/Sig gate preserved under auto-promotion)
+    signed_mis = tmp_path / "signed_misaligned.pdf"
+    with pymupdf.open() as doc:
+        for idx in range(2):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=scan_png)
+            _write_unicode_lines(
+                page,
+                [(72.0, 1300.0 if idx == 0 else 620.0, "OLD_SIGNED_MISALIGNED", 12.0)],
+                render_mode=3,
+            )
+        cat = doc.pdf_catalog()
+        sig_xref = doc.get_new_xref()
+        doc.update_object(
+            sig_xref,
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached "
+            "/ByteRange [0 100 200 300] /Contents <01020304> >>",
+        )
+        doc.xref_set_key(cat, "VpdfSigRef", f"{sig_xref} 0 R")
+        signed_mis.write_bytes(doc.tobytes(garbage=0, deflate=True))
+
+    r_sig = _run_vpdf_cli(["run", "--pdf", str(signed_mis), "--format", "pdf"], env_extra=env)
+    assert r_sig.returncode == 4, f"expected 4, got {r_sig.returncode}: {r_sig.stdout}"
+    validate_against_schema(json.loads(r_sig.stdout), "CliErrorEnvelope")
+
+    # 3. Partial run on pages 1-15 WITHOUT --force-ocr (simulate interrupted run)
+    r_part1 = _run_vpdf_cli(
+        [
+            "run",
+            "--pdf",
+            str(book_34),
+            "--pages",
+            "1-15",
+            "--format",
+            "pdf",
+            "--out-pdf",
+            str(tmp_path / "book_34_part1.pdf"),
+        ],
+        env_extra=env,
+    )
+    assert r_part1.returncode == 0, f"stderr={r_part1.stderr}\nstdout={r_part1.stdout}"
+    rec1 = json.loads(r_part1.stdout)
+    validate_against_schema(rec1, "VerificationReceipt")
+    assert rec1["status"] == "PASS"
+    assert rec1["newly_ocred_pages"] == 15
+    assert rec1["cached_pages_reused"] == 0
+
+    # Verify cache persisted routing_mode == 'corrupt_prior_ocr' for promoted in-bounds pages (e.g., p10)
+    sha16 = cs.sha256_file(book_34)[:16]
+    cdir = cs.get_doc_cache_dir(sha16, "balanced", create=False)
+    for pnum in (1, 10, 15):
+        entry = cs.load_page_cache_entry(cdir, pnum)
+        assert entry is not None
+        assert entry["routing_mode"] == "corrupt_prior_ocr"
+        assert entry["legacy_encoding"] is None
+
+    # 4. Full resumed run (WITHOUT --force-ocr, WITH --confirm-heavy): reuses 15 cached pages,
+    #    OCRs remaining 19 pages, strips old misaligned tokens across ALL 34 pages!
+    out_34 = tmp_path / "misaligned_book_34p_ocr.pdf"
+    r_full = _run_vpdf_cli(
+        [
+            "run",
+            "--pdf",
+            str(book_34),
+            "--format",
+            "pdf",
+            "--confirm-heavy",
+            "--out-pdf",
+            str(out_34),
+        ],
+        env_extra=env,
+    )
+    assert r_full.returncode == 0, f"stderr={r_full.stderr}\nstdout={r_full.stdout}"
+    rec_full = json.loads(r_full.stdout)
+    validate_against_schema(rec_full, "VerificationReceipt")
+    assert rec_full["status"] == "PASS"
+    assert rec_full["cached_pages_reused"] == 15
+    assert rec_full["newly_ocred_pages"] == 19
+    assert rec_full["routing_counts"]["corrupt_prior_ocr"] == 34
+    assert rec_full["alignment_audit"] is not None and rec_full["alignment_audit"]["passed"] is True
+
+    with pymupdf.open(str(out_34)) as odoc:
+        assert odoc.page_count == 34
+        for idx in range(34):
+            txt = odoc[idx].get_text("text")
+            assert "OLD_MISALIGNED_TOKEN" not in txt, f"Old hidden text survived on page {idx + 1}"
+            assert "OLD_OVERFLOW_LINE" not in txt, f"Old overflow text survived on page {idx + 1}"
+            assert f"CHƯƠNG {idx + 1}: NỘI DUNG NHẬN DẠNG TIẾNG VIỆT" in txt
+            assert unicodedata.is_normalized("NFC", txt)
+
+
+

@@ -16,7 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Canonical exit codes aligned with V-PDF family contract
+# Canonical release version & exit codes aligned with V-PDF family contract
+TOOL_VERSION = "1.2.0"
+
 EXIT_OK = 0
 EXIT_INVALID_INPUT = 2
 EXIT_AUTH_OR_PERMISSION_BLOCKED = 3
@@ -314,6 +316,7 @@ def make_error_envelope(
 ) -> dict[str, Any]:
     """Build canonical CliErrorEnvelope payload."""
     return {
+        "tool_version": TOOL_VERSION,
         "status": "ERROR",
         "error_code": str(error_code),
         "exit_code": int(exit_code),

@@ -18,7 +18,7 @@ Every page is classified independently during read-only pre-flight `probe` so cl
 - **`clean_unicode`**: Born-digital Unicode pages are kept 100% untouched in Searchable PDFs (`0s` OCR time) while their text spans are cached directly for instant Markdown/Text export.
 - **`legacy_vn` (`TCVN3` / `VNI-Windows`)**: Per-span `.Vn*` (`.Vn*H` all-caps) and `VNI-*` fonts are transcoded directly in-process to precomposed **Unicode NFC (`U+1EA0–U+1EF9`)** without optical OCR.
 - **`scanned_image`**: Image-only pages are rendered and recognized offline via the isolated optical worker (`RapidOCR` DBNet + `VietOCR`).
-- **`corrupt_prior_ocr`**: Garbled invisible OCR layers (`\ufffd`, broken CID/ToUnicode fonts) **and** full-image scanned pages (`>= 85%` coverage) with severely overflowing prior text (`> 12 pt` or `>= 10%` lines `> 6 pt`) are automatically flagged and stripped across the full expanded bounding region (`page.rect | cropbox | mediabox | all text bboxes` `+ 8.0 pt`, `clip=INFINITE_RECT()`) using mandatory `fill=False` text-only redaction (`PDF_REDACT_IMAGE_NONE`, `PDF_REDACT_LINE_ART_NONE`) before fresh OCR — never painting white over raster scans or red stamps. Pass `--force-ocr` on `probe`/`run` to intentionally re-OCR `clean_unicode`/`legacy_vn` pages (invalidating stale non-OCR cache entries while keeping OCR resume hits and enforcing `/Sig` & `--confirm-heavy` gates).
+- **`corrupt_prior_ocr`**: Garbled invisible OCR layers (`\ufffd`, broken CID/ToUnicode fonts), per-page overflowing prior text (`> 12 pt` or `>= 10%` lines `> 6 pt`), **and** systematically misaligned hidden prior-OCR layers across whole books (`ProbeReport.prior_ocr_misaligned_layer = true` detected automatically during default `probe` via Signal A overflow contagion or Signal B `<= 12`-page `96 DPI` ink-hit `< 0.65` / internal horizontal line overhang `> max(18 pt, 1.5% page width)`) are automatically promoted and stripped across the full expanded bounding region (`page.rect | cropbox | mediabox | all text bboxes` `+ 8.0 pt`, `clip=INFINITE_RECT()`) using mandatory `fill=False` text-only redaction (`PDF_REDACT_IMAGE_NONE`, `PDF_REDACT_LINE_ART_NONE`) before fresh OCR — never painting white over raster scans or red stamps, and leaving born-digital visible-text pages (`render_mode=0`) and well-aligned Searchable PDFs untouched as `clean_unicode`. Pass `--force-ocr` on `probe`/`run` to intentionally re-OCR `clean_unicode`/`legacy_vn` pages (invalidating stale non-OCR cache entries while keeping OCR resume hits and enforcing `/Sig` & `--confirm-heavy` gates).
 - **`blank`**: Blank pages are preserved untouched without triggering false verification failures.
 
 ### 2. High-Fidelity Searchable PDFs & Reading-Order Markdown/Text
@@ -39,7 +39,7 @@ Every page is classified independently during read-only pre-flight `probe` so cl
 ### 5. Hardware Resilience & Small-Batch Workflow (`2–5` Files)
 - **Lightweight Coordinator + Isolated ML Worker**: `scripts/vpdf_ocr.py` runs directly on host Python (`pymupdf>=1.24`), while heavy optical OCR runs only when needed via `uv run --python 3.12 scripts/ocr_engine_worker.py` (`balanced` = `vgg_seq2seq`, `accurate` = `vgg_transformer`).
 - **GTX 1660 SUPER CUDA Tuning, OOM Backoff & CPU Fallback**: Runs `torch.inference_mode()` CUDA `float32` aspect-ratio micro-batching (`~350 ms` / 24 lines, `< 700 MB` VRAM on Turing `sm_75`, explicitly disabling `bfloat16`, FlashAttention-2, and `fp16` autocast inside `VietOCR` to prevent `Seq2Seq` GRU assertion failures and `1e-12` `LayerNorm` `fp16` `NaN` underflow), dynamically halves batch size on CUDA OOM (`24 -> 12 -> 6 -> 3 -> 1`), and falls back cleanly to **CPU** with zero dropped lines.
-- **Adaptive Oversize-Page Rendering, Area-Aware ETA & Fast `probe`**: Keeps standard A4 pages at full `200`/`280 DPI` while capping oversize `1 px = 1 pt` scans adaptively (`2800`/`3500 px` long-edge cap, `1.15×` native scan DPI cap, `96 DPI` floor) with exact `(scale_x, scale_y)` back-mapping, area-scaled ETA in `ProbeReport.estimates`, single-pass `probe` text decoding, portrait `2-up` skip, and streamlined Layer-4 signature xref auditing.
+- **Adaptive Oversize-Page Rendering, Calibrated `"cuda"`/Dense-Line ETA & Fast `probe`**: Keeps standard A4 pages at full `200`/`280 DPI` while capping oversize `1 px = 1 pt` scans adaptively (`2800`/`3500 px` long-edge cap, `1.15×` native scan DPI cap, `96 DPI` floor) with exact `(scale_x, scale_y)` back-mapping. `ProbeReport.estimates` reports accurate `"cuda"` / `"cpu"` device labels and scales runtime by both rendered pixel area and a bounded dense-line multiplier (`1.0×–2.5×` when average prior line density exceeds `45` lines/page, combined `[0.5, 15.0]` clamp), alongside single-pass `probe` text decoding, portrait `2-up` skip, and streamlined Layer-4 signature xref auditing.
 - **Small Sequential Batching (`2–5` files)**: Processes `2–5` PDFs sequentially through full pre-flight audits and `VerificationReceipt == PASS` gates, emitting a per-file summary table (politely declining `> 5` bulk folders or background folder-watcher daemons).
 
 ---
@@ -96,14 +96,15 @@ python3 ~/.gemini/config/skills/v-pdf-ocr/scripts/vpdf_ocr.py --help
 
 ## CLI Reference (`scripts/vpdf_ocr.py`)
 
-All subcommands emit structured UTF-8 JSON (no BOM) to `stdout` (`stderr` carries single-line JSON progress events) and return deterministic exit codes:
+All subcommands emit structured UTF-8 JSON (no BOM) stamped with `tool_version` (`1.2.0`) to `stdout` (`stderr` carries single-line JSON progress events) and return deterministic exit codes. Pass root `--version` (`-V`) to print canonical `CliVersionInfo` JSON (`Exit Code 0`):
 
-| Subcommand | Purpose |
+| Subcommand / Flag | Purpose |
 | :--- | :--- |
-| `probe` | Read-only pre-flight audit (`ProbeReport`): 3-layer `/Sig`, encryption/permissions, 5-state per-page routing, cache status, GPU/CPU readiness, runtime estimate, and `one_shot_eligible` flag. |
-| `run` | End-to-end resumable chunked OCR (`--format pdf\|md\|txt\|both`, `--profile balanced\|accurate`, `--chunk-size`, `--force-ocr`, `--confirm-heavy`, `--in-place`, `--deskew`, `--split-2up`) + mandatory `VerificationReceipt` audit. |
+| `--version` / `-V` | Emits `CliVersionInfo` JSON (`{"schema_version": "1.0", "tool": "v-pdf-ocr", "tool_version": "1.2.0"}`) and exits `0` before subcommand validation. |
+| `probe` | Read-only pre-flight audit (`ProbeReport` + `tool_version`): 3-layer `/Sig`, encryption/permissions, 5-state per-page routing, automatic book-wide misaligned hidden prior-OCR detection (`prior_ocr_misaligned_layer`), cache status, `"cuda"`/`"cpu"` readiness, area + dense-line runtime estimate, and `one_shot_eligible` flag. |
+| `run` | End-to-end resumable chunked OCR (`--format pdf\|md\|txt\|both`, `--profile balanced\|accurate`, `--chunk-size`, `--force-ocr`, `--confirm-heavy`, `--in-place`, `--deskew`, `--split-2up`) + mandatory `VerificationReceipt` audit (automatically strips old hidden text layers when `prior_ocr_misaligned_layer == true`). |
 | `export` | Zero-re-OCR deliverable generation (`0s` optical OCR) from `%LOCALAPPDATA%\v-pdf-ocr\cache\` into `pdf`, `md`, `txt`, or `both` (`pdf + md`). |
-| `verify` | Deterministic post-write `VerificationReceipt` audit validating readability, page count invariants, Unicode NFC cleanliness, searchable text extractability, zero silent drops, and `alignment_audit` (full-book bbox geometry + stratified `<= 16`-page `96 DPI` `word_core_ink_hit_rate`). |
+| `verify` | Deterministic post-write `VerificationReceipt` (`tool_version`) audit validating readability, page count invariants, Unicode NFC cleanliness, searchable text extractability, zero silent drops, and `alignment_audit` (full-book bbox geometry + stratified `<= 16`-page `96 DPI` `word_core_ink_hit_rate` and `min_page_ink_hit_rate` across both newly OCRed and retained `clean_unicode` invisible-OCR scan pages; fails `Exit Code 6` if `word_core_ink_hit_rate < 0.60` or `min_page_ink_hit_rate < 0.65`). |
 | `render-flagged` | Opt-in PNG renderer for user-approved flagged pages (`180–200 DPI`), strictly confined inside `%TEMP%\v-pdf-ocr\<sha256_8>\vision_staging\`. |
 | `apply-vision-patch` | Validates `VisionPatchDocument` (`doc_sha256_16` binding), merges user-approved Vision overrides into cache, re-exports `.md`/`.txt` (`--re-export md\|txt\|both`), verifies `PASS`, and cleans temp staging. |
 
@@ -130,7 +131,7 @@ v-pdf-ocr/
 ├── LICENSE                            # MIT License (Copyright (c) 2026 vietdq99tb)
 ├── README.md                          # English primary documentation
 ├── README.vi.md                       # Vietnamese documentation
-├── pyproject.toml                     # Package & dev dependencies (v1.1.0)
+├── pyproject.toml                     # Package & dev dependencies (v1.2.0)
 ├── .gitattributes                     # LF normalization & binary asset rules
 ├── .gitignore                         # Public Git hygiene exclusions
 ├── .github/

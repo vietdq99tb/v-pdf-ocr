@@ -979,6 +979,7 @@ def test_t048_verifier_zero_silent_drops_false_on_missing_truncated_unreadable_o
         "max_overflow_pt": 0.0,
         "sampled_ink_pages": [],
         "word_core_ink_hit_rate": None,
+        "min_page_ink_hit_rate": None,
         "passed": False,
     }
 
@@ -2065,6 +2066,324 @@ def test_t033_non_split_target_pages_subset_ignores_untouched_pages(
     assert aa["sampled_ink_pages"] == [1]
     assert aa["word_core_ink_hit_rate"] is not None
     assert aa["word_core_ink_hit_rate"] >= 0.60
+
+
+def test_us2_v120_verifier_retained_invisible_ocr_min_page_ink_hit_and_immunity(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T012 (FR-005, FR-006, SC-003):
+    - Audits retained clean_unicode full-image invisible-OCR scan pages within target_pages
+      (both standard and --split-2up) without applying 6.0pt newly-written cropbox rule to them
+    - Computes min_page_ink_hit_rate across sampled pages with >= 20 eligible words
+    - Fails Exit Code 6 (and blocks --in-place swap) when min_page_ink_hit_rate < 0.65 even when
+      aggregate word_core_ink_hit_rate >= 0.85
+    - Ignores sparse <20-word pages (min_page_ink_hit_rate=None), blank pages, born-digital
+      visible-text pages (even over >=85% full-bleed images), and out-of-scope --pages.
+    """
+    import _pdf_layer_writer as writer
+    import _verifier as verifier
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    pw, ph = 595.0, 842.0
+    # 24 words rendered visibly onto top half of scan image (y=90..190)
+    top_24_specs = [
+        (72.0, 90.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một", 12.0),
+        (72.0, 120.0, "Văn bản tiếng Việt chuẩn dấu ắ ặ ể ỗ ự đ trên ảnh quét", 12.0),
+        (72.0, 150.0, "Nội dung bổ sung bảo đảm mật độ mực trên phần đầu trang giấy", 12.0),
+    ]
+    aligned_png = _render_text_to_png_bytes(top_24_specs, width=pw, height=ph, dpi=96)
+    misaligned_24_specs = [
+        (72.0, 560.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một", 12.0),
+        (72.0, 590.0, "Văn bản tiếng Việt ẩn đặt lệch hoàn toàn xuống lề trắng phía dưới", 12.0),
+    ]
+
+    # Measure aligned lines for accurate cache entries
+    vec_doc = pymupdf.open()
+    vp = vec_doc.new_page(width=pw, height=ph)
+    _write_unicode_lines(vp, top_24_specs)
+    measured_aligned_lines: list[dict[str, object]] = []
+    for blk in vp.get_text("dict").get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+            if txt:
+                bx0, by0, bx1, by1 = (float(v) for v in ln["bbox"])
+                measured_aligned_lines.append(
+                    {
+                        "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                        "quad_pt": None,
+                        "angle_deg": 0.0,
+                        "text_nfc": txt,
+                        "confidence": 0.98,
+                        "column_index": 0,
+                    }
+                )
+    vec_doc.close()
+
+    def _entry(sha16: str, pnum: int, mode: str, lines: list[dict[str, object]], w: float = pw, h: float = ph) -> dict[str, object]:
+        return {
+            "schema_version": "1.0",
+            "doc_sha256_16": sha16,
+            "profile": "balanced",
+            "page_num": pnum,
+            "routing_mode": mode,
+            "legacy_encoding": None,
+            "width_pt": w,
+            "height_pt": h,
+            "rotation_deg": 0,
+            "is_2up_spread": w > h * 1.25,
+            "lines": lines,
+            "mean_confidence": 0.98,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+
+    # 1. Retained clean_unicode full-image invisible-OCR page (misaligned) MUST be audited and FAIL Exit 6
+    src_retained = tmp_path / "retained_misaligned_clean.pdf"
+    with pymupdf.open() as doc:
+        p1 = doc.new_page(width=pw, height=ph)
+        p1.insert_image(p1.rect, stream=aligned_png)
+        _write_unicode_lines(p1, misaligned_24_specs, render_mode=3)
+        doc.save(str(src_retained), garbage=4, deflate=True)
+
+    sha_ret = cs.sha256_file(src_retained)
+    ret_bytes_before = src_retained.read_bytes()
+    cdir_ret = cs.get_doc_cache_dir(sha_ret[:16], "balanced", create=True)
+    cs.save_page_cache_entry(cdir_ret, _entry(sha_ret[:16], 1, "clean_unicode", []))
+
+    rec_ret = verifier.verify_outputs(
+        source_pdf=src_retained,
+        output_pdf=src_retained,
+        profile="balanced",
+        cache_dir=cdir_ret,
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_ret, "VerificationReceipt")
+    assert rec_ret["status"] == "FAIL"
+    assert rec_ret["exit_code"] == 6
+    aa_ret = rec_ret["alignment_audit"]
+    assert aa_ret is not None
+    assert aa_ret["sampled_ink_pages"] == [1]
+    assert aa_ret["min_page_ink_hit_rate"] is not None
+    assert aa_ret["min_page_ink_hit_rate"] < 0.65
+    assert aa_ret["passed"] is False
+
+    # --in-place export MUST be blocked on FAIL Exit 6 and leave source untouched
+    r_ip_ret = _run_cli(["export", "--pdf", str(src_retained), "--format", "pdf", "--in-place"], env_extra=env)
+    assert r_ip_ret.returncode == 6, f"expected 6, got {r_ip_ret.returncode}: {r_ip_ret.stdout}"
+    rec_ip_ret = json.loads(r_ip_ret.stdout)
+    validate_against_schema(rec_ip_ret, "VerificationReceipt")
+    assert rec_ip_ret["status"] == "FAIL"
+    assert rec_ip_ret["source_untouched"] is True
+    assert src_retained.read_bytes() == ret_bytes_before
+
+    # 2. Multi-page PDF where aggregate word_core_ink_hit_rate >= 0.85 (6 aligned pages)
+    #    but 1 page (>= 20 words) scores < 0.65 -> FAIL Exit 6 on min_page_ink_hit_rate!
+    src_masked = tmp_path / "high_avg_one_bad_page_7p.pdf"
+    with pymupdf.open() as doc:
+        for idx in range(7):
+            pg = doc.new_page(width=pw, height=ph)
+            pg.insert_image(pg.rect, stream=aligned_png)
+            if idx < 6:
+                _write_unicode_lines(pg, top_24_specs, render_mode=3)
+            else:
+                _write_unicode_lines(pg, misaligned_24_specs, render_mode=3)
+        doc.save(str(src_masked), garbage=4, deflate=True)
+
+    sha_mask = cs.sha256_file(src_masked)
+    mask_bytes_before = src_masked.read_bytes()
+    cdir_mask = cs.get_doc_cache_dir(sha_mask[:16], "balanced", create=True)
+    for pnum in range(1, 8):
+        cs.save_page_cache_entry(cdir_mask, _entry(sha_mask[:16], pnum, "clean_unicode", []))
+
+    r_mask_ip = _run_cli(["export", "--pdf", str(src_masked), "--format", "pdf", "--in-place"], env_extra=env)
+    assert r_mask_ip.returncode == 6, f"expected 6, got {r_mask_ip.returncode}: {r_mask_ip.stdout}"
+    rec_mask = json.loads(r_mask_ip.stdout)
+    validate_against_schema(rec_mask, "VerificationReceipt")
+    aa_mask = rec_mask["alignment_audit"]
+    assert aa_mask is not None
+    assert aa_mask["word_core_ink_hit_rate"] is not None
+    assert aa_mask["word_core_ink_hit_rate"] >= 0.85, f"Expected aggregate >= 0.85, got {aa_mask['word_core_ink_hit_rate']}"
+    assert aa_mask["min_page_ink_hit_rate"] is not None
+    assert aa_mask["min_page_ink_hit_rate"] < 0.65
+    assert aa_mask["passed"] is False
+    assert any("min_page_ink_hit_rate" in err for err in rec_mask["errors"])
+    assert rec_mask["source_untouched"] is True
+    assert src_masked.read_bytes() == mask_bytes_before
+
+    # 3. Retained clean_unicode invisible-OCR spread in --split-2up mode MUST be ink-audited & FAIL Exit 6
+    spread_w, spread_h = 842.0, 595.0
+    spread_ink_png = _render_text_to_png_bytes(
+        [
+            (50.0, 80.0, "CHƯƠNG TRÁI MỰC IN TRÊN NỬA TRÊN", 13.0),
+            (50.0, 110.0, "Dòng mực in bổ sung nửa trái của trang đôi.", 12.0),
+            (470.0, 80.0, "CHƯƠNG PHẢI MỰC IN TRÊN NỬA TRÊN", 13.0),
+            (470.0, 110.0, "Dòng mực in bổ sung nửa phải của trang đôi.", 12.0),
+        ],
+        width=spread_w,
+        height=spread_h,
+        dpi=96,
+    )
+    src_split_ret = tmp_path / "split_retained_inv_src.pdf"
+    out_split_ret = tmp_path / "split_retained_inv_out.pdf"
+    with pymupdf.open() as doc:
+        sp = doc.new_page(width=spread_w, height=spread_h)
+        sp.insert_image(sp.rect, stream=spread_ink_png)
+        # Put 24 invisible words on white bottom area of left half + 24 on right half
+        _write_unicode_lines(
+            sp,
+            [
+                (40.0, 440.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một", 10.0),
+                (40.0, 465.0, "Lớp chữ ẩn bị lệch xuống vùng trắng nửa trái hoàn toàn", 10.0),
+                (460.0, 440.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một", 10.0),
+                (460.0, 465.0, "Lớp chữ ẩn bị lệch xuống vùng trắng nửa phải hoàn toàn", 10.0),
+            ],
+            render_mode=3,
+        )
+        p_born = doc.new_page(width=pw, height=ph)
+        p_born.insert_image(p_born.rect, stream=aligned_png)
+        _write_unicode_lines(p_born, misaligned_24_specs, render_mode=0)  # visible text over full-bleed!
+        doc.save(str(src_split_ret), garbage=4, deflate=True)
+
+    sha_sp = cs.sha256_file(src_split_ret)[:16]
+    cdir_sp = cs.get_doc_cache_dir(sha_sp, "balanced", create=True)
+    e_sp1 = _entry(sha_sp, 1, "clean_unicode", [], w=spread_w, h=spread_h)
+    e_sp2 = _entry(sha_sp, 2, "clean_unicode", [], w=pw, h=ph)
+    cs.save_page_cache_entry(cdir_sp, e_sp1)
+    cs.save_page_cache_entry(cdir_sp, e_sp2)
+    writer.write_searchable_pdf(src_split_ret, out_split_ret, {1: e_sp1, 2: e_sp2}, split_2up=True)
+
+    rec_sp = verifier.verify_outputs(
+        source_pdf=src_split_ret,
+        output_pdf=out_split_ret,
+        profile="balanced",
+        cache_dir=cdir_sp,
+        expect_split_2up=True,
+        geometry_mode="split_2up",
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_sp, "VerificationReceipt")
+    assert rec_sp["status"] == "FAIL"
+    assert rec_sp["exit_code"] == 6
+    aa_sp = rec_sp["alignment_audit"]
+    assert aa_sp is not None
+    # Split halves (pages 1, 2) sampled; born-digital visible-text page 3 EXCLUDED!
+    assert aa_sp["sampled_ink_pages"] == [1, 2]
+    assert aa_sp["min_page_ink_hit_rate"] is not None
+    assert aa_sp["min_page_ink_hit_rate"] < 0.65
+    assert aa_sp["passed"] is False
+
+    # 4. Sparse (< 20 words) + blank + born-digital full-bleed visible-text + out-of-scope --pages -> PASS!
+    src_immune = tmp_path / "verifier_immunity.pdf"
+    with pymupdf.open() as doc:
+        # Page 1: sparse < 20 words (5 words on ink) + retained invisible OCR -> eligible < 20 -> min_page_ink_hit_rate=None
+        p1 = doc.new_page(width=pw, height=ph)
+        p1.insert_image(p1.rect, stream=aligned_png)
+        _write_unicode_lines(p1, [(72.0, 90.0, "Chú thích ngắn năm từ", 12.0)], render_mode=3)
+        # Page 2: blank page
+        doc.new_page(width=pw, height=ph)
+        # Page 3: born-digital visible text (render_mode=0) over full-bleed image -> MUST NOT be sampled
+        p3 = doc.new_page(width=pw, height=ph)
+        p3.insert_image(p3.rect, stream=aligned_png)
+        _write_unicode_lines(p3, misaligned_24_specs, render_mode=0)
+        # Page 4: misaligned invisible-OCR page OUTSIDE target_pages=[1, 2, 3] -> MUST NOT fail!
+        p4 = doc.new_page(width=pw, height=ph)
+        p4.insert_image(p4.rect, stream=aligned_png)
+        _write_unicode_lines(p4, misaligned_24_specs, render_mode=3)
+        doc.save(str(src_immune), garbage=4, deflate=True)
+
+    sha_imm = cs.sha256_file(src_immune)[:16]
+    cdir_imm = cs.get_doc_cache_dir(sha_imm, "balanced", create=True)
+    cs.save_page_cache_entry(cdir_imm, _entry(sha_imm, 1, "clean_unicode", []))
+    cs.save_page_cache_entry(cdir_imm, _entry(sha_imm, 2, "blank", []))
+    cs.save_page_cache_entry(cdir_imm, _entry(sha_imm, 3, "clean_unicode", []))
+
+    rec_imm = verifier.verify_outputs(
+        source_pdf=src_immune,
+        output_pdf=src_immune,
+        profile="balanced",
+        target_pages=[1, 2, 3],
+        cache_dir=cdir_imm,
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_imm, "VerificationReceipt")
+    assert rec_imm["status"] == "PASS", f"Unexpected FAIL: {rec_imm['errors']}"
+    assert rec_imm["exit_code"] == 0
+    aa_imm = rec_imm["alignment_audit"]
+    assert aa_imm is not None
+    assert aa_imm["sampled_ink_pages"] == [1]  # only page 1; p2 blank, p3 visible, p4 out-of-scope
+    assert aa_imm["min_page_ink_hit_rate"] is None  # < 20 eligible words on p1
+    assert aa_imm["passed"] is True
+
+
+def test_us3_v120_cli_version_flag_and_tool_version_on_all_json_envelopes(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T014 (FR-007, SC-005): Root --version and -V emit CliVersionInfo JSON (Exit 0) before
+    subcommand validation, and ProbeReport, VerificationReceipt, and CliErrorEnvelope all carry
+    tool_version == cs.TOOL_VERSION == '1.2.0'.
+    """
+    assert cs.TOOL_VERSION == "1.2.0"
+
+    # 1. --version and -V exit 0 with canonical CliVersionInfo JSON
+    for flag in ("--version", "-V"):
+        res = _run_cli([flag])
+        assert res.returncode == 0, f"{flag}: rc={res.returncode}, stderr={res.stderr}, stdout={res.stdout}"
+        payload = json.loads(res.stdout)
+        validate_against_schema(payload, "CliVersionInfo")
+        assert payload == {
+            "schema_version": "1.0",
+            "tool": "v-pdf-ocr",
+            "tool_version": "1.2.0",
+        }
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+
+    # 2. ProbeReport carries tool_version == "1.2.0"
+    src = make_scanned_pdf(tmp_path / "ver_trace.pdf", page_texts=[["Trang kiểm định phiên bản"]], dpi=72)
+    r_probe = _run_cli(["probe", "--pdf", str(src)], env_extra=env)
+    assert r_probe.returncode == 0, r_probe.stderr
+    rep = json.loads(r_probe.stdout)
+    validate_against_schema(rep, "ProbeReport")
+    assert rep["tool_version"] == "1.2.0"
+
+    # 3. VerificationReceipt (from run and verify) carries tool_version == "1.2.0"
+    r_run = _run_cli(["run", "--pdf", str(src), "--format", "pdf"], env_extra=env)
+    assert r_run.returncode == 0, r_run.stderr
+    rec_run = json.loads(r_run.stdout)
+    validate_against_schema(rec_run, "VerificationReceipt")
+    assert rec_run["tool_version"] == "1.2.0"
+
+    r_ver = _run_cli(
+        ["verify", "--source-pdf", str(src), "--output-pdf", str(tmp_path / "ver_trace_ocr.pdf")],
+        env_extra=env,
+    )
+    assert r_ver.returncode == 0, r_ver.stderr
+    rec_ver = json.loads(r_ver.stdout)
+    validate_against_schema(rec_ver, "VerificationReceipt")
+    assert rec_ver["tool_version"] == "1.2.0"
+
+    # 4. CliErrorEnvelope (missing file + argparse error) carries tool_version == "1.2.0"
+    for bad_args in (["probe", "--pdf", str(tmp_path / "missing.pdf")], ["probe", "--bad-flag"]):
+        r_err = _run_cli(bad_args, env_extra=env)
+        assert r_err.returncode == 2
+        err_env = json.loads(r_err.stdout)
+        validate_against_schema(err_env, "CliErrorEnvelope")
+        assert err_env["tool_version"] == "1.2.0"
+
+
 
 
 

@@ -1203,7 +1203,7 @@ def process_pages(
                 continue
             page = doc[pnum - 1]
             mode, legacy_enc, _metrics = vn.classify_page_text_health(page)
-            if force_ocr and mode in ("clean_unicode", "legacy_vn"):
+            if mode in ("clean_unicode", "legacy_vn"):
                 routing_mode = "corrupt_prior_ocr"
                 legacy_enc = None
             else:

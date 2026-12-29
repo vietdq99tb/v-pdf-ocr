@@ -600,7 +600,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     password_env=args.password_env,
                     chunk_out=chunk_out,
                     offline=bool(report["runtime_readiness"]["worker_env_ready"]),
-                    force_ocr=bool(args.force_ocr),
+                    force_ocr=bool(args.force_ocr or report.get("prior_ocr_misaligned_layer")),
                 )
             except Exception as exc:
                 cs.emit_json_stdout(
@@ -1166,6 +1166,41 @@ def cmd_apply_vision_patch(args: argparse.Namespace) -> int:
     return int(receipt["exit_code"])
 
 
+class _JsonVersionAction(argparse.Action):
+    """Emit canonical CliVersionInfo JSON and exit 0 before subcommand validation."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: Any = argparse.SUPPRESS,
+        help: str = "Show CLI version information as JSON and exit",
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> NoReturn:
+        cs.emit_json_stdout(
+            {
+                "schema_version": "1.0",
+                "tool": "v-pdf-ocr",
+                "tool_version": cs.TOOL_VERSION,
+            }
+        )
+        parser.exit(cs.EXIT_OK)
+
+
 class _JsonArgumentParser(argparse.ArgumentParser):
     """ArgumentParser subclass emitting canonical CliErrorEnvelope JSON on stdout for CLI arg errors."""
 
@@ -1185,6 +1220,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _JsonArgumentParser(
         prog="vpdf_ocr.py",
         description="V-PDF OCR — Vietnamese Scanned Book & Document PDF OCR CLI",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action=_JsonVersionAction,
     )
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_JsonArgumentParser)
 

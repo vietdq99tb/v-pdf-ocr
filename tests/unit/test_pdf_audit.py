@@ -188,12 +188,12 @@ def test_us3_adaptive_render_dpi_area_eta_single_pass_probe_and_sig_parity(
     validate_against_schema(rep_ov, "ProbeReport")
     assert rep_ov["estimates"]["seconds_per_ocr_page"] > rep_a4["estimates"]["seconds_per_ocr_page"]
 
-    # Area ratio clamping [0.5, 10.0]
+    # Area ratio clamping [0.5, 15.0]
     r_base = audit.estimate_runtime(10, "balanced", {"cuda_available": True}, area_multiplier=1.0)
     r_small = audit.estimate_runtime(10, "balanced", {"cuda_available": True}, area_multiplier=0.1)
     r_huge = audit.estimate_runtime(10, "balanced", {"cuda_available": True}, area_multiplier=50.0)
     assert r_small["seconds_per_ocr_page"] == pytest.approx(r_base["seconds_per_ocr_page"] * 0.5, rel=1e-2)
-    assert r_huge["seconds_per_ocr_page"] == pytest.approx(r_base["seconds_per_ocr_page"] * 10.0, rel=1e-2)
+    assert r_huge["seconds_per_ocr_page"] == pytest.approx(r_base["seconds_per_ocr_page"] * 15.0, rel=1e-2)
 
     # 4. Single-pass probe: extract_page_lines_decoded called strictly ONCE per page (not twice!)
     clean_pdf = make_clean_unicode_pdf(
@@ -222,4 +222,334 @@ def test_us3_adaptive_render_dpi_area_eta_single_pass_probe_and_sig_parity(
         sig_res = audit.audit_signatures(d)
         assert sig_res["has_signature"] is True
         assert sig_res["byterange_sig_detected"] is True
+
+
+def test_us1_v120_bookwide_prior_ocr_signal_a_signal_b_cache_and_hybrid_immunity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T007 (FR-002, FR-003, FR-004, SC-001, SC-002, SC-004):
+    - Signal A (overflow contagion): 5% overflowing (>=5 pages, >=2%) and >=10% on small books
+      promote 100% of invisible-OCR full-image target pages to corrupt_prior_ocr (0 Signal B raster cost)
+    - Signal B (stratified <=12-page 96 DPI sample): catches 0%-overflow books via B1 (<0.65 ink hit on >=20 words)
+      and B2 (median internal horizontal line overhang > max(18.0, 0.015 * page_w_pt))
+    - Invalidates stale clean_unicode/legacy_vn cache hits while preserving scanned_image/corrupt_prior_ocr hits
+    - Leaves well-aligned Searchable PDFs, full-bleed born-digital PDFs, and born-digital pages in hybrid PDFs
+      strictly untouched as clean_unicode.
+    """
+    import _cache_store as cs
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    monkeypatch.setenv("VPDF_OCR_MOCK_BACKEND", "1")
+    pw, ph = 595.0, 842.0
+
+    # Reusable aligned raster page with crisp dark Vietnamese lines at y=100..260, x=72..340
+    ink_lines_spec = [
+        (72.0, 100.0 + i * 24.0, f"Dòng văn bản mực in chuẩn số {i + 1} tiếng Việt ắ ặ ể ỗ ự đ", 12.0)
+        for i in range(6)
+    ]
+    aligned_png = _render_text_to_png_bytes(ink_lines_spec, width=pw, height=ph, dpi=96)
+
+    # 1. Signal A (large-book branch: 5 overflowing / 100 = 5% >= 2% and count == 5 >= 5)
+    sig_a_100 = tmp_path / "signal_a_5pct_100p.pdf"
+    with pymupdf.open() as doc:
+        for i in range(100):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=aligned_png)
+            if i < 5:
+                # Overflowing invisible OCR page
+                _write_unicode_lines(
+                    page,
+                    [
+                        (72.0, 100.0, "Dòng bình thường nằm trong khung", 12.0),
+                        (72.0, 1450.0, "Dòng tràn biên xa hơn sáu trăm điểm", 12.0),
+                    ],
+                    render_mode=3,
+                )
+            else:
+                # Remaining 95% stay strictly inside margins
+                _write_unicode_lines(page, ink_lines_spec[:2], render_mode=3)
+        doc.save(str(sig_a_100), garbage=4, deflate=True)
+
+    # Ensure Signal A triggers with ZERO page.get_pixmap calls (0 Signal B raster cost)
+    pixmap_calls = {"n": 0}
+    orig_get_pixmap = pymupdf.Page.get_pixmap
+
+    def _counting_pixmap(self: pymupdf.Page, *args: object, **kwargs: object) -> object:
+        pixmap_calls["n"] += 1
+        return orig_get_pixmap(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pymupdf.Page, "get_pixmap", _counting_pixmap)
+        rep_a100 = audit.probe_pdf(sig_a_100)
+    validate_against_schema(rep_a100, "ProbeReport")
+    assert pixmap_calls["n"] == 0, f"Signal A should skip Signal B rasterization, got {pixmap_calls['n']} pixmaps"
+    assert rep_a100["prior_ocr_misaligned_layer"] is True
+    assert rep_a100["routing_summary"]["corrupt_prior_ocr"] == 100
+    assert rep_a100["routing_summary"]["clean_unicode"] == 0
+    assert rep_a100["cache_status"]["uncached_ocr_pages"] == 100
+    assert "HEAVY_OCR_OVER_30_PAGES" in rep_a100["consent_gate_reasons"]
+
+    # 2. Signal A (small-book branch: 1 overflowing / 10 = 10% >= 10%) + cache invalidation vs resume hits
+    sig_a_10 = tmp_path / "signal_a_small_10p.pdf"
+    with pymupdf.open() as doc:
+        for i in range(10):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=aligned_png)
+            if i == 0:
+                _write_unicode_lines(
+                    page,
+                    [(72.0, 100.0, "Dòng đầu tiên", 12.0), (72.0, 1100.0, "Dòng tràn biên", 12.0)],
+                    render_mode=3,
+                )
+            else:
+                _write_unicode_lines(page, ink_lines_spec[:2], render_mode=3)
+        doc.save(str(sig_a_10), garbage=4, deflate=True)
+
+    sha16_a10 = cs.sha256_file(sig_a_10)[:16]
+    cdir_a10 = cs.get_doc_cache_dir(sha16_a10, "balanced", create=True)
+    for pnum, rmode in ((2, "clean_unicode"), (3, "legacy_vn"), (4, "corrupt_prior_ocr"), (5, "scanned_image")):
+        cs.save_page_cache_entry(
+            cdir_a10,
+            {
+                "schema_version": "1.0",
+                "doc_sha256_16": sha16_a10,
+                "profile": "balanced",
+                "page_num": pnum,
+                "routing_mode": rmode,
+                "legacy_encoding": "TCVN3" if rmode == "legacy_vn" else None,
+                "width_pt": pw,
+                "height_pt": ph,
+                "rotation_deg": 0,
+                "is_2up_spread": False,
+                "lines": [],
+                "mean_confidence": 0.95,
+                "complexity_flags": [],
+                "vision_override": None,
+                "updated_at_utc": cs.utc_now_iso(),
+            },
+        )
+
+    rep_a10 = audit.probe_pdf(sig_a_10)
+    validate_against_schema(rep_a10, "ProbeReport")
+    assert rep_a10["prior_ocr_misaligned_layer"] is True
+    assert rep_a10["routing_summary"]["corrupt_prior_ocr"] == 10
+    by_p = {p["page_num"]: p for p in rep_a10["pages"]}
+    assert by_p[2]["cached"] is False  # stale clean_unicode invalidated
+    assert by_p[3]["cached"] is False  # stale legacy_vn invalidated
+    assert by_p[4]["cached"] is True   # corrupt_prior_ocr resume hit preserved
+    assert by_p[5]["cached"] is True   # scanned_image resume hit preserved
+    assert rep_a10["cache_status"]["cached_pages"] == 2
+    assert rep_a10["cache_status"]["uncached_ocr_pages"] == 8
+
+    # 3. Signal B1 (0% overflow, >= 20 words placed over white bottom half -> ink hit < 0.65)
+    sig_b1 = tmp_path / "signal_b1_shifted_words.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=aligned_png)
+            shifted_24_words = [
+                (72.0, 560.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một mười hai", 12.0),
+                (72.0, 590.0, "Văn bản ẩn đặt lệch hoàn toàn xuống nửa dưới trắng sạch không có mực", 12.0),
+            ]
+            _write_unicode_lines(page, shifted_24_words, render_mode=3)
+        doc.save(str(sig_b1), garbage=4, deflate=True)
+
+    rep_b1 = audit.probe_pdf(sig_b1)
+    validate_against_schema(rep_b1, "ProbeReport")
+    assert rep_b1["prior_ocr_misaligned_layer"] is True
+    assert rep_b1["routing_summary"]["corrupt_prior_ocr"] == 4
+    assert rep_b1["routing_summary"]["clean_unicode"] == 0
+
+    # 4. Signal B2 (0% overflow, high word ink-hit, but horizontal lines stretched/shifted with > 25pt overhang)
+    # Ink spans x=72..245 at y=100..220; invisible lines cover x=72..440 (trailing ~195pt white overhang >> 18pt)
+    short_ink_spec = [
+        (72.0, 100.0 + i * 24.0, f"Dòng mực ngắn {i + 1} tiếng Việt", 12.0)
+        for i in range(5)
+    ]
+    short_ink_png = _render_text_to_png_bytes(short_ink_spec, width=pw, height=ph, dpi=96)
+    sig_b2 = tmp_path / "signal_b2_line_overhang.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=short_ink_png)
+            # Each line starts on ink (x=72) so many words hit ink, yet line box extends far right into white margin
+            stretched_lines = [
+                (72.0, 100.0 + i * 24.0, f"Dòng mực ngắn {i + 1} tiếng Việt kéo dài vượt biên mực rất nhiều", 12.0)
+                for i in range(5)
+            ]
+            _write_unicode_lines(page, stretched_lines, render_mode=3)
+        doc.save(str(sig_b2), garbage=4, deflate=True)
+
+    rep_b2 = audit.probe_pdf(sig_b2)
+    validate_against_schema(rep_b2, "ProbeReport")
+    assert rep_b2["prior_ocr_misaligned_layer"] is True
+    assert rep_b2["routing_summary"]["corrupt_prior_ocr"] == 4
+    assert rep_b2["routing_summary"]["clean_unicode"] == 0
+
+    # 5. Well-aligned Searchable PDF (20 pages) -> Signal B caps at <= 12 renders & keeps 100% clean_unicode
+    aligned_20 = tmp_path / "aligned_searchable_20p.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(20):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=aligned_png)
+            _write_unicode_lines(page, ink_lines_spec, render_mode=3)
+        doc.save(str(aligned_20), garbage=4, deflate=True)
+
+    pixmap_calls["n"] = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(pymupdf.Page, "get_pixmap", _counting_pixmap)
+        rep_al20 = audit.probe_pdf(aligned_20)
+    validate_against_schema(rep_al20, "ProbeReport")
+    assert pixmap_calls["n"] <= 12, f"Signal B exceeded 12-page cap: rendered {pixmap_calls['n']} pages"
+    assert rep_al20["prior_ocr_misaligned_layer"] is False
+    assert rep_al20["routing_summary"]["clean_unicode"] == 20
+    assert rep_al20["routing_summary"]["corrupt_prior_ocr"] == 0
+
+    # 6. Born-digital visible text over >=85% full-bleed background image -> 0% false positives
+    full_bleed_vis = tmp_path / "full_bleed_born_digital.pdf"
+    with pymupdf.open() as doc:
+        for i in range(3):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(page.rect, stream=aligned_png)
+            # Visible text placed in bottom area (not over the top ink) — MUST still stay clean_unicode!
+            _write_unicode_lines(
+                page,
+                [(72.0, 620.0, f"Trang bìa kỹ thuật số số {i + 1} hiển thị trực tiếp trên nền ảnh", 14.0)],
+                render_mode=0,
+            )
+        doc.save(str(full_bleed_vis), garbage=4, deflate=True)
+
+    rep_fb = audit.probe_pdf(full_bleed_vis)
+    validate_against_schema(rep_fb, "ProbeReport")
+    assert rep_fb["prior_ocr_misaligned_layer"] is False
+    assert rep_fb["routing_summary"]["clean_unicode"] == 3
+    assert rep_fb["routing_summary"]["corrupt_prior_ocr"] == 0
+
+    # 7. Hybrid PDF: 2 born-digital front-matter pages + 4 misaligned invisible-OCR scan body pages
+    #    ONLY the 4 scan body pages are promoted; born-digital front-matter stays clean_unicode!
+    hybrid_mis = tmp_path / "hybrid_frontmatter_plus_misaligned_scans.pdf"
+    with pymupdf.open() as doc:
+        # Page 1: standard born-digital TOC
+        p1 = doc.new_page(width=pw, height=ph)
+        _write_unicode_lines(p1, [(72.0, 90.0, "MỤC LỤC GỐC ĐIỆN TỬ CHUẨN UNICODE", 15.0)], render_mode=0)
+        # Page 2: born-digital cover with visible text over >=85% full-bleed image
+        p2 = doc.new_page(width=pw, height=ph)
+        p2.insert_image(p2.rect, stream=aligned_png)
+        _write_unicode_lines(p2, [(72.0, 640.0, "TRANG BÌA HIỂN THỊ TRÊN ẢNH NỀN", 14.0)], render_mode=0)
+        # Pages 3-6: misaligned invisible prior-OCR scanned chapters (1 overflowing + 3 internally shifted)
+        for j in range(4):
+            pg = doc.new_page(width=pw, height=ph)
+            pg.insert_image(pg.rect, stream=aligned_png)
+            if j == 0:
+                _write_unicode_lines(
+                    pg,
+                    [(72.0, 100.0, "Chương quét tràn khung", 12.0), (72.0, 1300.0, "Tràn dưới", 12.0)],
+                    render_mode=3,
+                )
+            else:
+                _write_unicode_lines(pg, [(72.0, 600.0, "Chữ ẩn đặt lệch trên vùng trắng", 12.0)], render_mode=3)
+        doc.save(str(hybrid_mis), garbage=4, deflate=True)
+
+    rep_hyb = audit.probe_pdf(hybrid_mis)
+    validate_against_schema(rep_hyb, "ProbeReport")
+    assert rep_hyb["prior_ocr_misaligned_layer"] is True
+    assert rep_hyb["routing_summary"]["clean_unicode"] == 2
+    assert rep_hyb["routing_summary"]["corrupt_prior_ocr"] == 4
+    hyb_modes = {p["page_num"]: p["routing_mode"] for p in rep_hyb["pages"]}
+    assert hyb_modes[1] == "clean_unicode"
+    assert hyb_modes[2] == "clean_unicode"
+    assert all(hyb_modes[k] == "corrupt_prior_ocr" for k in (3, 4, 5, 6))
+
+    # 8. Explicit --force-ocr overrides routing directly with prior_ocr_misaligned_layer == False
+    rep_forced = audit.probe_pdf(sig_a_10, force_ocr=True)
+    validate_against_schema(rep_forced, "ProbeReport")
+    assert rep_forced["force_ocr"] is True
+    assert rep_forced["prior_ocr_misaligned_layer"] is False
+    assert rep_forced["routing_summary"]["corrupt_prior_ocr"] == 10
+
+
+def test_us3_v120_cuda_device_label_and_dense_line_eta_calibration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T015 (FR-008, SC-006): estimate_runtime() and probe_pdf() emit device=='cuda' (never 'cuda_fp16')
+    when CUDA is available, and apply bounded line_density_multiplier = clamp(avg_prior_lines / 45.0, 1.0, 2.5)
+    inside overall [0.5, 15.0] clamp on dense >45-line/page books.
+    """
+    from conftest import _render_text_to_png_bytes, _write_unicode_lines
+
+    # 1. Direct estimate_runtime() device label & bounded line_density_multiplier checks
+    est_cuda = audit.estimate_runtime(10, "balanced", {"cuda_available": True})
+    est_cpu = audit.estimate_runtime(10, "balanced", {"cuda_available": False})
+    assert est_cuda["device"] == "cuda"
+    assert est_cuda["device"] != "cuda_fp16"
+    assert est_cpu["device"] == "cpu"
+
+    est_dense_2x = audit.estimate_runtime(
+        10, "balanced", {"cuda_available": True}, area_multiplier=1.0, line_density_multiplier=2.0
+    )
+    assert est_dense_2x["seconds_per_ocr_page"] == pytest.approx(
+        est_cuda["seconds_per_ocr_page"] * 2.0, rel=1e-2
+    )
+    assert est_dense_2x["estimated_total_seconds"] == pytest.approx(
+        est_dense_2x["seconds_per_ocr_page"] * 10.0, rel=1e-2
+    )
+
+    # line_density_multiplier clamped to [1.0, 2.5]; combined clamped to [0.5, 15.0]
+    est_ld_low = audit.estimate_runtime(
+        10, "balanced", {"cuda_available": True}, area_multiplier=1.0, line_density_multiplier=0.2
+    )
+    est_ld_cap = audit.estimate_runtime(
+        10, "balanced", {"cuda_available": True}, area_multiplier=1.0, line_density_multiplier=5.0
+    )
+    est_comb_cap = audit.estimate_runtime(
+        10, "balanced", {"cuda_available": True}, area_multiplier=10.0, line_density_multiplier=2.5
+    )
+    assert est_ld_low["seconds_per_ocr_page"] == pytest.approx(est_cuda["seconds_per_ocr_page"], rel=1e-2)
+    assert est_ld_cap["seconds_per_ocr_page"] == pytest.approx(est_cuda["seconds_per_ocr_page"] * 2.5, rel=1e-2)
+    assert est_comb_cap["seconds_per_ocr_page"] == pytest.approx(est_cuda["seconds_per_ocr_page"] * 15.0, rel=1e-2)
+
+    # 2. End-to-end probe_pdf() comparison: normal (<=45 lines/page) vs dense (~90 lines/page) equal-A4 books
+    monkeypatch.setenv("VPDF_OCR_MOCK_BACKEND", "1")
+    monkeypatch.setenv("VPDF_MOCK_CUDA", "1")
+    pw, ph = 595.0, 842.0
+    scan_png = _render_text_to_png_bytes(
+        [(72.0, 80.0, "Nội dung ảnh quét A4 kiểm định ETA", 12.0)],
+        width=pw,
+        height=ph,
+        dpi=150,
+    )
+
+    normal_pdf = tmp_path / "eta_normal_20lines.pdf"
+    dense_pdf = tmp_path / "eta_dense_90lines.pdf"
+    with pymupdf.open() as doc_n, pymupdf.open() as doc_d:
+        for _ in range(2):
+            pn = doc_n.new_page(width=pw, height=ph)
+            pn.insert_image(pn.rect, stream=scan_png)
+            _write_unicode_lines(
+                pn,
+                [(72.0, 1200.0 + i * 12.0, f"Dòng thường số {i + 1}", 8.0) for i in range(20)],
+                render_mode=3,
+            )
+
+            pd = doc_d.new_page(width=pw, height=ph)
+            pd.insert_image(pd.rect, stream=scan_png)
+            # 90 lines/page (2x the 45-line baseline -> line_density_multiplier == 2.0)
+            _write_unicode_lines(
+                pd,
+                [(72.0, 1200.0 + i * 10.0, f"Dòng dày đặc số {i + 1}", 7.0) for i in range(90)],
+                render_mode=3,
+            )
+        doc_n.save(str(normal_pdf), garbage=4, deflate=True)
+        doc_d.save(str(dense_pdf), garbage=4, deflate=True)
+
+    rep_n = audit.probe_pdf(normal_pdf)
+    rep_d = audit.probe_pdf(dense_pdf)
+    validate_against_schema(rep_n, "ProbeReport")
+    validate_against_schema(rep_d, "ProbeReport")
+    assert rep_n["estimates"]["device"] == "cuda"
+    assert rep_d["estimates"]["device"] == "cuda"
+    ratio = rep_d["estimates"]["seconds_per_ocr_page"] / rep_n["estimates"]["seconds_per_ocr_page"]
+    assert 1.85 <= ratio <= 2.15, f"Expected ~2.0x dense-line ETA ratio for 90 vs 20 lines, got {ratio:.3f}"
+
+
 

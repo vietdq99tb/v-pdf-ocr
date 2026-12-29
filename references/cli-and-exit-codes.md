@@ -13,12 +13,26 @@
     --cache-dir "<cache_dir>" --device auto --batch-size 24 --out "<chunk.json>"
   ```
 - **Stream Discipline**:
-  - `stdout`: strictly UTF-8 without BOM machine-parseable JSON (`ProbeReport`, `VerificationReceipt`, or `CliErrorEnvelope`).
+  - `stdout`: strictly UTF-8 without BOM machine-parseable JSON (`CliVersionInfo`, `ProbeReport`, `VerificationReceipt`, or `CliErrorEnvelope`), stamped uniformly with `"tool_version"` (`1.2.0`).
   - `stderr`: single-line JSON progress events (`{"event":"chunk_progress",...}`) and runtime diagnostics only.
 
 ---
 
-## 2. Subcommand Reference
+## 2. Root Flags & Subcommand Reference
+
+### `--version` / `-V` — CLI Version Traceability
+```powershell
+python "<skill_dir>\scripts\vpdf_ocr.py" --version
+python "<skill_dir>\scripts\vpdf_ocr.py" -V
+```
+Exits with `Exit Code 0` before subcommand validation and emits `CliVersionInfo` (`references/schemas.json#/$defs/CliVersionInfo`):
+```json
+{
+  "schema_version": "1.0",
+  "tool": "v-pdf-ocr",
+  "tool_version": "1.2.0"
+}
+```
 
 ### `probe` — Read-Only Pre-Flight Inspection
 ```powershell
@@ -26,7 +40,10 @@ python "<skill_dir>\scripts\vpdf_ocr.py" probe `
   --pdf "<path\to\input.pdf>" [--pages "1-10,25-30"] [--profile balanced|accurate] `
   [--force-ocr] [--password-env VPDF_PASSWORD] [--out "<temp\probe.json>"]
 ```
-Emits `ProbeReport` (`references/schemas.json#/$defs/ProbeReport`). Never modifies source PDF or downloads ML weights. Passing `--force-ocr` routes non-blank target pages to `corrupt_prior_ocr` (or keeps `scanned_image`), ignores stale `clean_unicode`/`legacy_vn` cache entries while preserving resumable OCR hits, and sets `force_ocr: true`.
+Emits `ProbeReport` (`references/schemas.json#/$defs/ProbeReport`, including `tool_version` and `prior_ocr_misaligned_layer`). Never modifies source PDF or downloads ML weights.
+- **Automatic Book-Wide Misaligned Prior-OCR Detection**: On default `probe` (without `--force-ocr`), evaluates full-image (`>= 85%`) invisible-OCR (`>= 90%` invisible chars via `page.get_texttrace()`) target pages via **Signal A** (overflow contagion: `>= 5` anomalous pages representing `>= 2%`, or `>= 10%` when `>= 2` pages) and **Signal B** (stratified `<= 12`-page `96 DPI` grayscale check for `< 0.65` ink hit on `>= 20`-word pages OR median internal horizontal line white-space overhang `> max(18.0, 0.015 * page_w_pt)`). When triggered, sets `prior_ocr_misaligned_layer: true`, promotes all full-image invisible-OCR `clean_unicode` target pages to `corrupt_prior_ocr`, invalidates stale `clean_unicode`/`legacy_vn` cache entries while preserving OCR resume hits, and leaves born-digital visible-text pages (`render_mode=0`) untouched as `clean_unicode`.
+- **Calibrated `estimates`**: Reports `estimates.device` as `"cuda"` (when CUDA is available) or `"cpu"` (never `"cuda_fp16"`), scaling runtime by `clamp(area_multiplier * line_density_multiplier, 0.5, 15.0)` where `line_density_multiplier = clamp(avg_prior_lines / 45.0, 1.0, 2.5)` for dense `> 45`-line/page books.
+- Passing `--force-ocr` routes non-blank target pages directly to `corrupt_prior_ocr` (or keeps `scanned_image`), ignores stale `clean_unicode`/`legacy_vn` cache entries while preserving resumable OCR hits, and sets `force_ocr: true`, `prior_ocr_misaligned_layer: false`.
 
 ### `run` — End-to-End Resumable Chunked OCR + Export + Verify
 ```powershell
@@ -41,11 +58,11 @@ python "<skill_dir>\scripts\vpdf_ocr.py" run `
   [--password-env VPDF_PASSWORD] [--receipt-out "<temp\receipt.json>"]
 ```
 - `--format both` produces `<stem>_ocr.pdf` **and** `<stem>.md`.
-- `--force-ocr` forces non-blank target pages through full-extent text stripping and fresh OCR (still enforcing `/Sig` Exit `4` and `> 30`-page `--confirm-heavy` Exit `7`).
+- Automatically propagates worker stripping (`corrupt_prior_ocr` persistence + full-extent `fill=False` redaction) whenever `prior_ocr_misaligned_layer == true` or `--force-ocr` is passed (always enforcing `/Sig` Exit `4` and `> 30`-page `--confirm-heavy` Exit `7`).
 - When `runtime_readiness.worker_env_ready == true`, worker chunks run with built-in local `VietOCR` config and `uv run --offline` (`0` outbound network calls; retries without `--offline` only if cached wheels are missing during setup).
 - Validates explicit `VPDF_FONT_PATH` early against Vietnamese NFC and semicolon (`U+003B` vs `U+037E`) round-trip checks, exiting `2` (`INVALID_FONT`) before writing outputs.
 - Persists every completed page atomically to `%LOCALAPPDATA%\v-pdf-ocr\cache\<sha256_16>_<profile>\page_<NNNN>.json`.
-- Emits `VerificationReceipt` (including `alignment_audit`) and cleans `%TEMP%\v-pdf-ocr\<sha256_8>\` ONLY when `status == "PASS"`.
+- Emits `VerificationReceipt` (including `tool_version` and `alignment_audit` with `min_page_ink_hit_rate`) and cleans `%TEMP%\v-pdf-ocr\<sha256_8>\` ONLY when `status == "PASS"`.
 
 ### `export` — Zero-Re-OCR Deliverable Generation from Cache
 ```powershell
@@ -66,7 +83,7 @@ python "<skill_dir>\scripts\vpdf_ocr.py" verify `
   [--pages "<spec>"] [--expect-split-2up] [--in-place-backup "<path\to\source.bak.pdf>"] `
   [--password-env VPDF_PASSWORD] [--out "<receipt.json>"]
 ```
-Returns Exit Code `0` (`PASS`) or Exit Code `6` (`FAIL` with diagnostic `errors[]`).
+Returns Exit Code `0` (`PASS`) or Exit Code `6` (`FAIL` with diagnostic `errors[]`). `alignment_audit` audits both newly OCR-embedded pages and retained `clean_unicode` full-image invisible-OCR scan pages within `target_pages` (standard and `--split-2up`), failing with `Exit Code 6` (and blocking `--in-place` swap) if `out_of_bounds_pages` is non-empty, aggregate `word_core_ink_hit_rate < 0.60`, or per-page `min_page_ink_hit_rate < 0.65` (computed across sampled pages with `>= 20` eligible words; `null` if none qualify).
 
 ### `render-flagged` — Opt-In Vision Staging PNG Renderer
 ```powershell
@@ -93,7 +110,7 @@ python "<skill_dir>\scripts\vpdf_ocr.py" apply-vision-patch `
 
 | Exit Code | Constant | `error_code` / Payload | Required Action |
 | :---: | :--- | :--- | :--- |
-| `0` | `EXIT_OK` | `ProbeReport` / `VerificationReceipt (PASS)` | Operation succeeded and verified. |
+| `0` | `EXIT_OK` | `CliVersionInfo` / `ProbeReport` / `VerificationReceipt (PASS)` | Operation succeeded and verified. |
 | `2` | `EXIT_INVALID_INPUT` | `INVALID_INPUT`, `INVALID_FONT`, `CACHE_INCOMPLETE`, `PATCH_HASH_MISMATCH` | Stop and report exact input/font/path/cache validation error in Vietnamese. |
 | `3` | `EXIT_AUTH_OR_PERMISSION_BLOCKED` | `AUTH_OR_PERMISSION_BLOCKED`, `MODIFY_PERMISSION_RESTRICTED` | Prompt user for ephemeral session password (`--password-env VPDF_PASSWORD`) or confirm `--allow-unlock-copy`. |
 | `4` | `EXIT_SIGNATURE_CONSENT_REQUIRED` | `SIGNATURE_CONSENT_REQUIRED`, `SIGNATURE_IN_PLACE_FORBIDDEN` | Permanently refuse `--in-place`; warn in Vietnamese and require explicit confirmation + `--allow-signed-copy`. |

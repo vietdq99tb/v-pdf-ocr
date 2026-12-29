@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -530,15 +531,19 @@ def estimate_runtime(
     readiness: dict[str, Any],
     *,
     area_multiplier: float = 1.0,
+    line_density_multiplier: float = 1.0,
 ) -> dict[str, Any]:
-    """Estimate OCR duration scaled by average adaptive rendered pixel area relative to A4."""
+    """Estimate OCR duration scaled by adaptive rendered pixel area and dense-line multiplier."""
     if readiness.get("cuda_available"):
-        device = "cuda_fp16"
+        device = "cuda"
         base_sec = 0.65 if profile == "balanced" else 1.35
     else:
         device = "cpu"
         base_sec = 3.2 if profile == "balanced" else 6.5
-    clamped_mult = max(0.5, min(10.0, float(area_multiplier) if math.isfinite(float(area_multiplier)) else 1.0))
+    safe_area = float(area_multiplier) if math.isfinite(float(area_multiplier)) else 1.0
+    safe_ld = float(line_density_multiplier) if math.isfinite(float(line_density_multiplier)) else 1.0
+    clamped_ld = max(1.0, min(2.5, safe_ld))
+    clamped_mult = max(0.5, min(15.0, safe_area * clamped_ld))
     sec_per_page = round(base_sec * clamped_mult, 3)
     total = round(max(0, int(uncached_ocr_pages)) * sec_per_page, 2)
     return {
@@ -546,6 +551,144 @@ def estimate_runtime(
         "seconds_per_ocr_page": sec_per_page,
         "estimated_total_seconds": total,
     }
+
+
+def _select_stratified_indices(indices: list[int], max_samples: int = 12) -> list[int]:
+    """Select up to max_samples evenly spaced items preserving ascending order."""
+    n = len(indices)
+    if n <= max_samples:
+        return list(indices)
+    if max_samples <= 1:
+        return [indices[0]]
+    return [indices[round(i * (n - 1) / (max_samples - 1))] for i in range(max_samples)]
+
+
+def _signal_b_page_alignment_check(
+    page: pymupdf.Page,
+    decoded_lines: list[dict[str, Any]],
+) -> tuple[bool, bool, bool]:
+    """Render page at 96 DPI grayscale and evaluate Signal B alignment checks.
+
+    Returns (b1_low_ink_hit, b2_has_qualifying_lines, b2_overhang_misaligned).
+    """
+    try:
+        pix = page.get_pixmap(dpi=96, colorspace=pymupdf.csGRAY, alpha=False)
+        samples = pix.samples
+        total_px = len(samples)
+        img_w = pix.width
+        img_h = pix.height
+        if total_px <= 0 or img_w <= 0 or img_h <= 0:
+            return False, False, False
+
+        dark_px = sum(1 for b in samples if b < 242)
+        if (dark_px / total_px) < 0.002:
+            return False, False, False
+
+        rect = pymupdf.Rect(page.rect)
+        pw = float(rect.width)
+        ph = float(rect.height)
+        if pw <= 0.0 or ph <= 0.0:
+            return False, False, False
+        sx = img_w / pw
+        sy = img_h / ph
+
+        # Check B1: per-page word core ink-hit rate (< 0.65 on >= 20 eligible words)
+        try:
+            words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
+        except Exception:
+            words = []
+
+        hits = 0
+        eligible = 0
+        for w in words:
+            try:
+                wx0, wy0, wx1, wy1 = (float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not all(math.isfinite(v) for v in (wx0, wy0, wx1, wy1)):
+                continue
+            if wx1 <= wx0 or wy1 <= wy0:
+                continue
+            dx = (wx1 - wx0) * 0.15
+            dy = (wy1 - wy0) * 0.15
+            cx0 = (wx0 + dx - rect.x0) * sx
+            cx1 = (wx1 - dx - rect.x0) * sx
+            cy0 = (wy0 + dy - rect.y0) * sy
+            cy1 = (wy1 - dy - rect.y0) * sy
+            px0 = max(0, min(img_w - 1, int(math.floor(cx0))))
+            px1 = max(px0 + 1, min(img_w, int(math.ceil(cx1))))
+            py0 = max(0, min(img_h - 1, int(math.floor(cy0))))
+            py1 = max(py0 + 1, min(img_h, int(math.ceil(cy1))))
+            eligible += 1
+            hit = False
+            for py in range(py0, py1):
+                off = py * img_w
+                row_slice = samples[off + px0 : off + px1]
+                if row_slice and min(row_slice) < 242:
+                    hit = True
+                    break
+            if hit:
+                hits += 1
+
+        if eligible >= 20 and (hits / eligible) < 0.65:
+            return True, False, False
+
+        # Check B2: internal [lx0, lx1] horizontal line white-space overhang
+        overhangs: list[float] = []
+        for ln in decoded_lines:
+            bbox = ln.get("bbox_pt")
+            if not bbox or len(bbox) != 4:
+                continue
+            try:
+                lx0, ly0, lx1, ly1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (lx0, ly0, lx1, ly1)):
+                continue
+            lw = lx1 - lx0
+            lh = ly1 - ly0
+            if lw < 40.0 or lh <= 0.0 or lw <= lh * 1.5:
+                continue
+
+            px0 = max(0, min(img_w - 1, int(math.floor((lx0 - rect.x0) * sx))))
+            px1 = max(px0 + 1, min(img_w, int(math.ceil((lx1 - rect.x0) * sx))))
+            py0 = max(0, min(img_h - 1, int(math.floor((ly0 - rect.y0) * sy))))
+            py1 = max(py0 + 1, min(img_h, int(math.ceil((ly1 - rect.y0) * sy))))
+
+            first_px = img_w
+            last_px = -1
+            for py in range(py0, py1):
+                off = py * img_w
+                row = samples[off + px0 : off + px1]
+                if not row or min(row) >= 242:
+                    continue
+                lim_l = min(len(row), first_px - px0)
+                for rx in range(lim_l):
+                    if row[rx] < 242:
+                        first_px = px0 + rx
+                        break
+                start_r = max(0, last_px - px0 + 1)
+                for rx in range(len(row) - 1, start_r - 1, -1):
+                    if row[rx] < 242:
+                        last_px = px0 + rx
+                        break
+
+            if last_px < 0:
+                overhang_pt = lw
+            else:
+                ink_x0_pt = rect.x0 + (first_px / sx)
+                ink_x1_pt = rect.x0 + ((last_px + 1) / sx)
+                overhang_pt = max(0.0, ink_x0_pt - lx0, lx1 - ink_x1_pt)
+            overhangs.append(overhang_pt)
+
+        if not overhangs:
+            return False, False, False
+
+        med_overhang = float(statistics.median(overhangs))
+        threshold_pt = max(18.0, 0.015 * pw)
+        return False, True, (med_overhang > threshold_pt)
+    except Exception:
+        return False, False, False
 
 
 def probe_pdf(
@@ -579,6 +722,82 @@ def probe_pdf(
         cache_dir = cs.get_doc_cache_dir(sha16, profile, create=False)
         cached_set = cs.list_cached_pages(cache_dir, expected_sha256_16=sha16, expected_profile=profile)
 
+        # Pass 1: collect per-page classification, metrics, decoded lines, and geometry
+        raw_pages: list[dict[str, Any]] = []
+        invisible_prior_ocr_pages: list[dict[str, Any]] = []
+
+        for pnum in target_pages:
+            page = doc[pnum - 1]
+            mode, legacy_enc, metrics, decoded_lines = vn.classify_page_text_health_with_lines(page)
+            rect = page.rect
+            w_pt = float(rect.width)
+            h_pt = float(rect.height)
+            rot = int(page.rotation) % 360
+            if rot not in (0, 90, 180, 270):
+                rot = 0
+
+            entry_raw = {
+                "pnum": pnum,
+                "mode": mode,
+                "legacy_enc": legacy_enc,
+                "metrics": metrics,
+                "decoded_lines": decoded_lines,
+                "w_pt": w_pt,
+                "h_pt": h_pt,
+                "rot": rot,
+            }
+            raw_pages.append(entry_raw)
+            if (
+                metrics.get("full_image_coverage", 0.0) >= 0.85
+                and metrics.get("is_invisible_text_layer", False)
+                and mode in ("clean_unicode", "corrupt_prior_ocr")
+            ):
+                invisible_prior_ocr_pages.append(entry_raw)
+
+        # Evaluate book-wide misaligned hidden prior-OCR layer (default probe only; --force-ocr overrides directly)
+        prior_ocr_misaligned_layer = False
+        if (not force_ocr) and invisible_prior_ocr_pages:
+            inv_total = len(invisible_prior_ocr_pages)
+            anomalous_count = sum(
+                1 for item in invisible_prior_ocr_pages if item["metrics"].get("geometry_anomaly", False)
+            )
+            anomalous_ratio = anomalous_count / inv_total
+            # Signal A: overflow contagion (0 rasterization cost)
+            if (anomalous_count >= 5 and anomalous_ratio >= 0.02) or (
+                inv_total >= 2 and anomalous_ratio >= 0.10
+            ):
+                prior_ocr_misaligned_layer = True
+            else:
+                # Signal B: stratified <= 12-page 96 DPI grayscale ink-hit & line-overhang sample
+                clean_inv_items = [
+                    item for item in invisible_prior_ocr_pages if item["mode"] == "clean_unicode"
+                ]
+                if clean_inv_items:
+                    sample_idxs = _select_stratified_indices(
+                        list(range(len(clean_inv_items))), max_samples=12
+                    )
+                    qualifying_overhang_pages = 0
+                    overhang_misaligned_pages = 0
+                    for s_idx in sample_idxs:
+                        s_item = clean_inv_items[s_idx]
+                        b1_hit, b2_qual, b2_mis = _signal_b_page_alignment_check(
+                            doc[s_item["pnum"] - 1], s_item["decoded_lines"]
+                        )
+                        if b1_hit:
+                            prior_ocr_misaligned_layer = True
+                            break
+                        if b2_qual:
+                            qualifying_overhang_pages += 1
+                            if b2_mis:
+                                overhang_misaligned_pages += 1
+                    if not prior_ocr_misaligned_layer and (
+                        overhang_misaligned_pages >= 2
+                        or (qualifying_overhang_pages == 1 and overhang_misaligned_pages == 1)
+                    ):
+                        prior_ocr_misaligned_layer = True
+
+        # Pass 2: single final tally loop with promotion & cache invalidation
+        invisible_pnums = {item["pnum"] for item in invisible_prior_ocr_pages}
         counts = {
             "clean_unicode": 0,
             "legacy_vn": 0,
@@ -592,18 +811,27 @@ def probe_pdf(
         uncached_ocr_pages = 0
         uncached_non_ocr_pages = 0
         ocr_render_areas_px: list[float] = []
+        ocr_prior_line_counts: list[int] = []
 
-        for pnum in target_pages:
+        for item in raw_pages:
+            pnum = item["pnum"]
             page = doc[pnum - 1]
-            mode, legacy_enc, _metrics, decoded_lines = vn.classify_page_text_health_with_lines(page)
+            mode = item["mode"]
+            legacy_enc = item["legacy_enc"]
+            decoded_lines = item["decoded_lines"]
+            w_pt = item["w_pt"]
+            h_pt = item["h_pt"]
+            rot = item["rot"]
+
             if force_ocr and mode in ("clean_unicode", "legacy_vn"):
                 mode = "corrupt_prior_ocr"
                 legacy_enc = None
+            elif prior_ocr_misaligned_layer and mode == "clean_unicode" and pnum in invisible_pnums:
+                mode = "corrupt_prior_ocr"
+                legacy_enc = None
+
             counts[mode] += 1
 
-            rect = page.rect
-            w_pt = float(rect.width)
-            h_pt = float(rect.height)
             if h_pt > 0.0 and (w_pt / h_pt) >= 1.25:
                 is_2up = detect_2up_candidate(page, decoded_lines or None)
             else:
@@ -612,7 +840,7 @@ def probe_pdf(
                 spread_2up_pages.append(pnum)
 
             is_cached = pnum in cached_set
-            if force_ocr and is_cached and mode != "blank":
+            if is_cached and mode in ("corrupt_prior_ocr", "scanned_image"):
                 cached_entry = cs.load_page_cache_entry(cache_dir, pnum)
                 if cached_entry is not None and cached_entry.get("routing_mode") in ("clean_unicode", "legacy_vn"):
                     is_cached = False
@@ -623,12 +851,10 @@ def probe_pdf(
                 native_dpi = get_dominant_scan_native_dpi(page)
                 eff_dpi = compute_effective_render_dpi(w_pt, h_pt, profile, native_img_dpi=native_dpi)
                 ocr_render_areas_px.append((w_pt * eff_dpi / 72.0) * (h_pt * eff_dpi / 72.0))
+                if decoded_lines:
+                    ocr_prior_line_counts.append(len(decoded_lines))
             else:
                 uncached_non_ocr_pages += 1
-
-            rot = int(page.rotation) % 360
-            if rot not in (0, 90, 180, 270):
-                rot = 0
 
             page_items.append(
                 {
@@ -683,15 +909,22 @@ def probe_pdf(
             if ocr_render_areas_px and a4_baseline_area_px > 0.0
             else 1.0
         )
+        if ocr_prior_line_counts:
+            avg_prior_lines = sum(ocr_prior_line_counts) / len(ocr_prior_line_counts)
+            line_density_multiplier = min(2.5, max(1.0, avg_prior_lines / 45.0))
+        else:
+            line_density_multiplier = 1.0
         estimates = estimate_runtime(
             uncached_ocr_pages,
             profile,
             runtime_readiness,
             area_multiplier=area_multiplier,
+            line_density_multiplier=line_density_multiplier,
         )
 
         return {
             "schema_version": "1.0",
+            "tool_version": cs.TOOL_VERSION,
             "source_path": str(resolved_path),
             "sha256": full_sha,
             "sha256_8": sha8,
@@ -701,6 +934,7 @@ def probe_pdf(
             "target_pages": target_pages,
             "profile": profile,
             "force_ocr": bool(force_ocr),
+            "prior_ocr_misaligned_layer": bool(prior_ocr_misaligned_layer),
             "encryption_audit": encryption_audit,
             "signature_audit": signature_audit,
             "routing_summary": routing_summary,

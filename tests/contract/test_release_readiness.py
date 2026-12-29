@@ -82,7 +82,9 @@ def test_license_and_pyproject_metadata_contract() -> None:
     pyproject_data = tomllib.loads(pyproject_raw.decode("utf-8"))
     project = pyproject_data["project"]
     assert project["name"] == "v-pdf-ocr"
-    assert project["version"] == "1.1.0"
+    assert project["version"] == "1.2.0"
+    assert cs.TOOL_VERSION == "1.2.0"
+    assert cs.TOOL_VERSION == project["version"]
     assert project["readme"] == "README.md"
     assert project["requires-python"] == ">=3.11"
 
@@ -176,7 +178,7 @@ def test_bilingual_readme_parity_and_contract_4() -> None:
         # Sibling v-pdf-bookmark handoff
         "https://github.com/vietdq99tb/v-pdf-bookmark",
         "v-pdf-bookmark",
-        # All 6 CLI subcommands + v1.1.0 offline/QA hardening tokens
+        # All 6 CLI subcommands + v1.1.0/v1.2.0 QA alignment & version traceability tokens
         "probe",
         "run",
         "export",
@@ -185,6 +187,10 @@ def test_bilingual_readme_parity_and_contract_4() -> None:
         "apply-vision-patch",
         "--force-ocr",
         "alignment_audit",
+        "--version",
+        "tool_version",
+        "prior_ocr_misaligned_layer",
+        "min_page_ink_hit_rate",
         # Repo layout & test command
         "agents/openai.yaml",
         "pytest",
@@ -200,6 +206,16 @@ def test_bilingual_readme_parity_and_contract_4() -> None:
             assert re.search(rf"\|\s*`{code}`\s*\|", text), (
                 f"{label} missing exit code `{code}` row in exit code table"
             )
+
+    # Verify runtime operational docs also document v1.2.0 tokens
+    skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    cli_ref_text = (REPO_ROOT / "references" / "cli-and-exit-codes.md").read_text(encoding="utf-8")
+    edge_ref_text = (REPO_ROOT / "references" / "pdf-ocr-edge-cases.md").read_text(encoding="utf-8")
+    for tok in ("--version", "tool_version", "prior_ocr_misaligned_layer", "min_page_ink_hit_rate"):
+        assert tok in skill_text, f"SKILL.md missing v1.2.0 token: {tok!r}"
+        assert tok in cli_ref_text, f"references/cli-and-exit-codes.md missing v1.2.0 token: {tok!r}"
+    for tok in ("prior_ocr_misaligned_layer", "min_page_ink_hit_rate"):
+        assert tok in edge_ref_text, f"references/pdf-ocr-edge-cases.md missing v1.2.0 token: {tok!r}"
 
 
 def _build_deterministic_skill_archive(repo_root: Path, dist_dir: Path) -> tuple[Path, Path]:
@@ -346,6 +362,16 @@ def test_deterministic_14_file_skill_archive_build_unpack_and_cli_help(tmp_path:
     for subcmd in ("probe", "run", "export", "verify", "render-flagged", "apply-vision-patch"):
         assert subcmd in res.stdout
 
+    res_ver = subprocess.run(
+        [sys.executable, "-B", str(cli), "--version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert res_ver.returncode == 0, res_ver.stderr
+    assert '"tool_version": "1.2.0"' in res_ver.stdout
+
 
 def test_ci_workflow_contract() -> None:
     """US2 / FR-008: Verify .github/workflows/ci.yml triggers, Linux/Windows jobs, hygiene & 14-file smoke."""
@@ -405,11 +431,11 @@ def test_release_tag_version_parity_and_sha256_verification(tmp_path: Path) -> N
     """US3 / FR-009 / SC-005: Positive/negative tag parity against pyproject.toml & .sha256 integrity verification."""
     pyproject_path = REPO_ROOT / "pyproject.toml"
 
-    # Positive: v1.1.0 matches pyproject.toml version 1.1.0
-    assert _validate_release_tag_parity("v1.1.0", pyproject_path) == "1.1.0"
+    # Positive: v1.2.0 matches pyproject.toml version 1.2.0
+    assert _validate_release_tag_parity("v1.2.0", pyproject_path) == "1.2.0"
 
     # Negative: mismatched tag versions or invalid tag formats MUST fail fast
-    for bad_tag in ("v1.0.0", "v1.1.1", "v2.0.0", "1.1.0", "v1.1.0-rc1"):
+    for bad_tag in ("v1.0.0", "v1.1.0", "v1.2.1", "v2.0.0", "1.2.0", "v1.2.0-rc1"):
         try:
             _validate_release_tag_parity(bad_tag, pyproject_path)
             raise AssertionError(f"Expected tag parity failure for {bad_tag!r}")

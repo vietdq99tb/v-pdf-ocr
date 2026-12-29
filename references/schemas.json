@@ -1,8 +1,22 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://v-pdf-ocr.local/specs/003-qa-alignment-offline-hardening/contracts/json-schemas.json",
-  "title": "V-PDF OCR Canonical JSON Contracts (v1.1.0)",
+  "$id": "https://v-pdf-ocr.local/specs/004-bookwide-ocr-alignment/contracts/json-schemas.json",
+  "title": "V-PDF OCR Canonical JSON Contracts (v1.2.0)",
   "$defs": {
+    "SemVer": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "CliVersionInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tool", "tool_version"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "tool": { "const": "v-pdf-ocr" },
+        "tool_version": { "$ref": "#/$defs/SemVer" }
+      }
+    },
     "Profile": {
       "type": "string",
       "enum": ["balanced", "accurate"]
@@ -100,6 +114,7 @@
       "additionalProperties": false,
       "required": [
         "schema_version",
+        "tool_version",
         "source_path",
         "sha256",
         "sha256_8",
@@ -108,6 +123,7 @@
         "page_count",
         "target_pages",
         "profile",
+        "prior_ocr_misaligned_layer",
         "encryption_audit",
         "signature_audit",
         "routing_summary",
@@ -122,6 +138,7 @@
       ],
       "properties": {
         "schema_version": { "const": "1.0" },
+        "tool_version": { "$ref": "#/$defs/SemVer" },
         "source_path": { "type": "string", "minLength": 1 },
         "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "sha256_8": { "type": "string", "pattern": "^[0-9a-f]{8}$" },
@@ -135,6 +152,7 @@
         },
         "profile": { "$ref": "#/$defs/Profile" },
         "force_ocr": { "type": "boolean" },
+        "prior_ocr_misaligned_layer": { "type": "boolean" },
         "encryption_audit": { "$ref": "#/$defs/EncryptionAudit" },
         "signature_audit": { "$ref": "#/$defs/SignatureAudit" },
         "routing_summary": { "$ref": "#/$defs/PageRoutingSummary" },
@@ -188,7 +206,7 @@
           "additionalProperties": false,
           "required": ["device", "seconds_per_ocr_page", "estimated_total_seconds"],
           "properties": {
-            "device": { "type": "string", "enum": ["cuda_fp16", "cpu"] },
+            "device": { "type": "string", "enum": ["cuda", "cpu"] },
             "seconds_per_ocr_page": { "type": "number", "minimum": 0 },
             "estimated_total_seconds": { "type": "number", "minimum": 0 }
           }
@@ -353,6 +371,7 @@
         "max_overflow_pt",
         "sampled_ink_pages",
         "word_core_ink_hit_rate",
+        "min_page_ink_hit_rate",
         "passed"
       ],
       "properties": {
@@ -371,6 +390,11 @@
           "minimum": 0,
           "maximum": 1
         },
+        "min_page_ink_hit_rate": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
         "passed": { "type": "boolean" }
       }
     },
@@ -379,6 +403,7 @@
       "additionalProperties": false,
       "required": [
         "schema_version",
+        "tool_version",
         "status",
         "exit_code",
         "source_path",
@@ -401,6 +426,7 @@
       ],
       "properties": {
         "schema_version": { "const": "1.0" },
+        "tool_version": { "$ref": "#/$defs/SemVer" },
         "status": { "type": "string", "enum": ["PASS", "FAIL"] },
         "exit_code": { "type": "integer", "enum": [0, 6] },
         "source_path": { "type": "string", "minLength": 1 },
@@ -436,8 +462,9 @@
     "CliErrorEnvelope": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "error_code", "exit_code", "message", "details"],
+      "required": ["tool_version", "status", "error_code", "exit_code", "message", "details"],
       "properties": {
+        "tool_version": { "$ref": "#/$defs/SemVer" },
         "status": { "const": "ERROR" },
         "error_code": { "type": "string", "minLength": 1 },
         "exit_code": { "type": "integer", "enum": [2, 3, 4, 5, 7] },

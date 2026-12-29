@@ -183,7 +183,12 @@ def _audit_pdf_alignment(
                         mode = baseline_modes.get(src_pnum, "scanned_image")
                         has_lines = bool(words)
                     is_newly_written = mode in ("scanned_image", "corrupt_prior_ocr", "legacy_vn")
-                    is_invisible_ocr = mode in ("scanned_image", "corrupt_prior_ocr") and has_lines
+                    if mode in ("scanned_image", "corrupt_prior_ocr") and has_lines:
+                        is_invisible_ocr = True
+                    elif mode == "clean_unicode" and bool(words) and vn.is_page_invisible_prior_ocr(page):
+                        is_invisible_ocr = True
+                    else:
+                        is_invisible_ocr = False
             else:
                 is_newly_written = True
                 is_invisible_ocr = bool(words)
@@ -200,7 +205,12 @@ def _audit_pdf_alignment(
                     mode = baseline_modes.get(pnum, "scanned_image")
                     has_lines = bool(words)
                 is_newly_written = mode in ("scanned_image", "corrupt_prior_ocr", "legacy_vn")
-                is_invisible_ocr = mode in ("scanned_image", "corrupt_prior_ocr") and has_lines
+                if mode in ("scanned_image", "corrupt_prior_ocr") and has_lines:
+                    is_invisible_ocr = True
+                elif mode == "clean_unicode" and bool(words) and vn.is_page_invisible_prior_ocr(page):
+                    is_invisible_ocr = True
+                else:
+                    is_invisible_ocr = False
 
         page_bad = False
         for w in words:
@@ -231,23 +241,34 @@ def _audit_pdf_alignment(
     sampled_ink_pages: list[int] = []
     total_hits = 0
     total_eligible = 0
+    per_page_rates: list[float] = []
     for c_i in sampled_indices:
         p_idx, p_words = ink_candidates[c_i]
         sampled_ink_pages.append(p_idx + 1)
         hits, eligible = _page_words_core_ink_stats(out_doc[p_idx], p_words)
         total_hits += hits
         total_eligible += eligible
+        if eligible >= 20:
+            per_page_rates.append(hits / eligible)
 
     hit_rate: float | None = (
         round(total_hits / total_eligible, 4) if total_eligible > 0 else None
     )
-    passed = (len(out_of_bounds_pages) == 0) and (hit_rate is None or hit_rate >= 0.60)
+    min_page_hit_rate: float | None = (
+        round(min(per_page_rates), 4) if per_page_rates else None
+    )
+    passed = (
+        (len(out_of_bounds_pages) == 0)
+        and (hit_rate is None or hit_rate >= 0.60)
+        and (min_page_hit_rate is None or min_page_hit_rate >= 0.65)
+    )
     return {
         "checked_pages": checked_pages,
         "out_of_bounds_pages": out_of_bounds_pages,
         "max_overflow_pt": round(max_overflow_pt, 2),
         "sampled_ink_pages": sampled_ink_pages,
         "word_core_ink_hit_rate": hit_rate,
+        "min_page_ink_hit_rate": min_page_hit_rate,
         "passed": passed,
     }
 
@@ -370,6 +391,7 @@ def verify_outputs(
             "max_overflow_pt": 0.0,
             "sampled_ink_pages": [],
             "word_core_ink_hit_rate": None,
+            "min_page_ink_hit_rate": None,
             "passed": False,
         }
 
@@ -511,6 +533,12 @@ def verify_outputs(
                                     f"Kiểm toán khớp mực in thất bại: word_core_ink_hit_rate={hit_rate:.4f} < 0.60 "
                                     f"trên các trang mẫu {alignment_audit['sampled_ink_pages']}."
                                 )
+                            min_page_rate = alignment_audit["min_page_ink_hit_rate"]
+                            if min_page_rate is not None and min_page_rate < 0.65:
+                                errors.append(
+                                    f"Kiểm toán khớp mực theo từng trang thất bại: min_page_ink_hit_rate={min_page_rate:.4f} < 0.65 "
+                                    f"trên các trang mẫu {alignment_audit['sampled_ink_pages']}."
+                                )
                 finally:
                     out_doc.close()
             except Exception as exc:
@@ -597,6 +625,7 @@ def verify_outputs(
 
     return {
         "schema_version": "1.0",
+        "tool_version": cs.TOOL_VERSION,
         "status": "PASS" if passed else "FAIL",
         "exit_code": cs.EXIT_OK if passed else cs.EXIT_VERIFICATION_FAILED,
         "source_path": str(src_path),
