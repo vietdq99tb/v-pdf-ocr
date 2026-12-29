@@ -2327,11 +2327,11 @@ def test_us2_v120_verifier_retained_invisible_ocr_min_page_ink_hit_and_immunity(
 def test_us3_v120_cli_version_flag_and_tool_version_on_all_json_envelopes(
     tmp_path: Path, isolated_vpdf_env: dict[str, Path]
 ) -> None:
-    """T014 (FR-007, SC-005): Root --version and -V emit CliVersionInfo JSON (Exit 0) before
+    """T014 (FR-011): Root --version and -V emit CliVersionInfo JSON (Exit 0) before
     subcommand validation, and ProbeReport, VerificationReceipt, and CliErrorEnvelope all carry
-    tool_version == cs.TOOL_VERSION == '1.2.0'.
+    tool_version == cs.TOOL_VERSION == '1.3.0'.
     """
-    assert cs.TOOL_VERSION == "1.2.0"
+    assert cs.TOOL_VERSION == "1.3.0"
 
     # 1. --version and -V exit 0 with canonical CliVersionInfo JSON
     for flag in ("--version", "-V"):
@@ -2342,7 +2342,7 @@ def test_us3_v120_cli_version_flag_and_tool_version_on_all_json_envelopes(
         assert payload == {
             "schema_version": "1.0",
             "tool": "v-pdf-ocr",
-            "tool_version": "1.2.0",
+            "tool_version": "1.3.0",
         }
 
     env = {
@@ -2351,20 +2351,20 @@ def test_us3_v120_cli_version_flag_and_tool_version_on_all_json_envelopes(
         "VPDF_OCR_MOCK_BACKEND": "1",
     }
 
-    # 2. ProbeReport carries tool_version == "1.2.0"
+    # 2. ProbeReport carries tool_version == "1.3.0"
     src = make_scanned_pdf(tmp_path / "ver_trace.pdf", page_texts=[["Trang kiểm định phiên bản"]], dpi=72)
     r_probe = _run_cli(["probe", "--pdf", str(src)], env_extra=env)
     assert r_probe.returncode == 0, r_probe.stderr
     rep = json.loads(r_probe.stdout)
     validate_against_schema(rep, "ProbeReport")
-    assert rep["tool_version"] == "1.2.0"
+    assert rep["tool_version"] == "1.3.0"
 
-    # 3. VerificationReceipt (from run and verify) carries tool_version == "1.2.0"
+    # 3. VerificationReceipt (from run and verify) carries tool_version == "1.3.0"
     r_run = _run_cli(["run", "--pdf", str(src), "--format", "pdf"], env_extra=env)
     assert r_run.returncode == 0, r_run.stderr
     rec_run = json.loads(r_run.stdout)
     validate_against_schema(rec_run, "VerificationReceipt")
-    assert rec_run["tool_version"] == "1.2.0"
+    assert rec_run["tool_version"] == "1.3.0"
 
     r_ver = _run_cli(
         ["verify", "--source-pdf", str(src), "--output-pdf", str(tmp_path / "ver_trace_ocr.pdf")],
@@ -2373,15 +2373,162 @@ def test_us3_v120_cli_version_flag_and_tool_version_on_all_json_envelopes(
     assert r_ver.returncode == 0, r_ver.stderr
     rec_ver = json.loads(r_ver.stdout)
     validate_against_schema(rec_ver, "VerificationReceipt")
-    assert rec_ver["tool_version"] == "1.2.0"
+    assert rec_ver["tool_version"] == "1.3.0"
 
-    # 4. CliErrorEnvelope (missing file + argparse error) carries tool_version == "1.2.0"
+    # 4. CliErrorEnvelope (missing file + argparse error) carries tool_version == "1.3.0"
     for bad_args in (["probe", "--pdf", str(tmp_path / "missing.pdf")], ["probe", "--bad-flag"]):
         r_err = _run_cli(bad_args, env_extra=env)
         assert r_err.returncode == 2
         err_env = json.loads(r_err.stdout)
         validate_against_schema(err_env, "CliErrorEnvelope")
-        assert err_env["tool_version"] == "1.2.0"
+        assert err_env["tool_version"] == "1.3.0"
+
+
+def test_us3_v130_default_chunk_size_80_and_denoised_complexity_flags() -> None:
+    """T014 (FR-008, FR-009, SC-005): Verify default run --chunk-size == 80, zero false
+    math_formula flags on Vietnamese prose ('hòa tan'/'tan'/'gỗ lim'), zero false dense_table
+    flags on 2-column numbered prose, and 100% detection on genuine formulas & >=3-col tables.
+    """
+    import ocr_engine_worker as worker
+
+    # 1. Default run --chunk-size == 80
+    args = vpdf_ocr.build_parser().parse_args(["run", "--pdf", "sample.pdf"])
+    assert args.chunk_size == 80
+
+    # 2. Dense Vietnamese prose packed with 'hòa tan', 'tan', 'gỗ lim', ranges & dates -> 0 math_formula
+    vn_prose_lines = [
+        {
+            "bbox_pt": [40.0, 60.0 + i * 14.0, 270.0, 72.0 + i * 14.0],
+            "text_nfc": (
+                f"Dòng {i + 1}: Hoạt chất dễ hòa tan trong nước ấm, tan nhanh; gỗ lim xanh dài 5-7mm (2026-12-29)."
+            ),
+            "confidence": 0.96,
+        }
+        for i in range(60)
+    ]
+    assert "math_formula" not in worker.detect_complexity_flags(vn_prose_lines, 0.96)
+
+    # 3. 2-column Vietnamese numbered prose (standalone list markers <= 18pt left of column text) -> 0 dense_table
+    two_col_numbered: list[dict[str, object]] = []
+    for row in range(10):
+        ry = 80.0 + row * 18.0
+        two_col_numbered.extend(
+            [
+                {"bbox_pt": [40.0, ry, 52.0, ry + 12.0], "text_nfc": f"{row + 1}.", "confidence": 0.95},
+                {"bbox_pt": [60.0, ry, 250.0, ry + 12.0], "text_nfc": f"Mục trái {row + 1}", "confidence": 0.95},
+                {"bbox_pt": [315.0, ry, 500.0, ry + 12.0], "text_nfc": f"Mục phải {row + 1}", "confidence": 0.95},
+            ]
+        )
+    assert "dense_table" not in worker.detect_complexity_flags(two_col_numbered, 0.95)
+
+    # 4. Genuine math formula page -> math_formula flagged
+    math_lines = [
+        {"bbox_pt": [50.0, 80.0, 360.0, 96.0], "text_nfc": "f(x) = sin(x) + cos(x) * 2", "confidence": 0.92},
+        {"bbox_pt": [50.0, 105.0, 360.0, 121.0], "text_nfc": "dy/dx = 2x + 1", "confidence": 0.92},
+        {"bbox_pt": [50.0, 130.0, 360.0, 146.0], "text_nfc": "lim_{x->0} tan(x) / x = 1", "confidence": 0.92},
+        {"bbox_pt": [50.0, 155.0, 360.0, 171.0], "text_nfc": "y = log_2(n) + x^2", "confidence": 0.92},
+    ]
+    assert "math_formula" in worker.detect_complexity_flags(math_lines, 0.92)
+
+    # 5. Genuine 3-column x 5-row structured table -> dense_table flagged
+    table_lines: list[dict[str, object]] = []
+    for r in range(5):
+        ry = 100.0 + r * 20.0
+        for c, cx0 in enumerate((60.0, 210.0, 370.0)):
+            table_lines.append(
+                {"bbox_pt": [cx0 + (r % 2) * 3.0, ry, cx0 + 100.0, ry + 14.0], "text_nfc": f"Giá trị {r}.{c}", "confidence": 0.95}
+            )
+    assert "dense_table" in worker.detect_complexity_flags(table_lines, 0.95)
+
+
+def test_us3_v130_verifier_dark_crimson_cover_aligned_pass_vs_misaligned_fail_and_blank_guard(
+    tmp_path: Path, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T014 (FR-010, SC-006): VerificationReceipt.alignment_audit MUST pass aligned light-colored
+    text over dark crimson covers (RGB(134, 25, 31)), fail Exit Code 6 on misaligned >=20-word
+    layers over empty dark crimson background, and ignore solid dark blank pages cleanly.
+    """
+    import _verifier as verifier
+    from conftest import _write_unicode_lines
+
+    pw, ph = 595.0, 842.0
+    crimson = (134.0 / 255.0, 25.0 / 255.0, 31.0 / 255.0)
+    white = (1.0, 1.0, 1.0)
+    title_24_specs = [
+        (60.0, 140.0, "TỪ ĐIỂN CÂY THUỐC VÀ ĐỘNG VẬT LÀM THUỐC Ở VIỆT NAM", 13.0),
+        (60.0, 175.0, "NHÀ XUẤT BẢN KHOA HỌC VÀ KỸ THUẬT HÀ NỘI TẬP MỘT", 13.0),
+        (60.0, 210.0, "VIỆN DƯỢC LIỆU BỘ Y TẾ BIÊN SOẠN CHI TIẾT", 13.0),
+    ]
+
+    vec = pymupdf.open()
+    vp = vec.new_page(width=pw, height=ph)
+    vp.draw_rect(vp.rect, color=None, fill=crimson)
+    _write_unicode_lines(vp, title_24_specs, render_mode=0, color=white)
+    cover_png = vp.get_pixmap(dpi=120, alpha=False).tobytes("png")
+    vec.close()
+
+    # 1. Aligned white-on-crimson cover -> PASS
+    p_cover_src = tmp_path / "crimson_cover_src.pdf"
+    p_cover_ok = tmp_path / "crimson_cover_ok.pdf"
+    with pymupdf.open() as d:
+        pg = d.new_page(width=pw, height=ph)
+        pg.insert_image(pg.rect, stream=cover_png)
+        d.save(str(p_cover_src), garbage=4, deflate=True)
+
+    with pymupdf.open(str(p_cover_src)) as d:
+        _write_unicode_lines(d[0], title_24_specs, render_mode=3)
+        d.save(str(p_cover_ok), garbage=4, deflate=True)
+
+    rec_ok = verifier.verify_outputs(
+        source_pdf=p_cover_src,
+        output_pdf=p_cover_ok,
+        profile="accurate",
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_ok, "VerificationReceipt")
+    assert rec_ok["status"] == "PASS", f"Expected dark-cover PASS, got errors: {rec_ok['errors']}"
+    assert rec_ok["exit_code"] == 0
+    aa_ok = rec_ok["alignment_audit"]
+    assert aa_ok is not None and aa_ok["passed"] is True
+    assert aa_ok["min_page_ink_hit_rate"] is not None and aa_ok["min_page_ink_hit_rate"] >= 0.85
+
+    # 2. Misaligned >=20 words on empty dark crimson bottom area -> FAIL Exit Code 6!
+    p_cover_bad = tmp_path / "crimson_cover_misaligned.pdf"
+    with pymupdf.open(str(p_cover_src)) as d:
+        _write_unicode_lines(
+            d[0],
+            [
+                (60.0, 560.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một mười hai", 12.0),
+                (60.0, 595.0, "Chữ ẩn đặt lệch trên vùng nền bìa đỏ sẫm trống không có chữ sáng", 12.0),
+            ],
+            render_mode=3,
+        )
+        d.save(str(p_cover_bad), garbage=4, deflate=True)
+
+    rec_bad = verifier.verify_outputs(
+        source_pdf=p_cover_src,
+        output_pdf=p_cover_bad,
+        profile="accurate",
+        clean_temp_on_pass=False,
+    )
+    validate_against_schema(rec_bad, "VerificationReceipt")
+    assert rec_bad["status"] == "FAIL"
+    assert rec_bad["exit_code"] == 6
+    aa_bad = rec_bad["alignment_audit"]
+    assert aa_bad is not None and aa_bad["passed"] is False
+    assert aa_bad["min_page_ink_hit_rate"] is not None and aa_bad["min_page_ink_hit_rate"] < 0.65
+
+    # 3. Solid uniform dark crimson blank page -> (0, 0) via blank activity guard
+    vec_b = pymupdf.open()
+    vpb = vec_b.new_page(width=pw, height=ph)
+    vpb.draw_rect(vpb.rect, color=None, fill=crimson)
+    solid_dark_png = vpb.get_pixmap(dpi=72, alpha=False).tobytes("png")
+    vec_b.close()
+    with pymupdf.open() as d:
+        pg = d.new_page(width=pw, height=ph)
+        pg.insert_image(pg.rect, stream=solid_dark_png)
+        assert verifier._page_words_core_ink_stats(pg, [(60.0, 100.0, 140.0, 114.0, "Word", 0, 0, 0)]) == (0, 0)
+
 
 
 

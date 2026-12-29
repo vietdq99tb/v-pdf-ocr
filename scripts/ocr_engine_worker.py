@@ -63,7 +63,16 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 _MATH_SYMBOL_RE = re.compile(r"[∑∫√∞≈≠≤≥±×÷∂∆∇∈∉⊂⊃∪∩∀∃αβγδεθλμπσφψω]")
-_MATH_EXPR_RE = re.compile(r"(?:[A-Za-z]\s*=\s*[-+0-9A-Za-z\(\)]|\b(?:sin|cos|tan|log|lim|dx|dy)\b|[\^_]\s*\{?[0-9A-Za-z])")
+_MATH_EXPR_RE = re.compile(
+    r"(?:\b(?:sin|cos|tan|cot|log|ln|lim|exp)\s*(?:\(|\[|_|\^|\d)"
+    r"|\bd[xyzt]\s*/\s*d[xyzt]\b"
+    r"|[\^_]\s*(?:\{[^}]+\}|[0-9])"
+    r"|(?:[A-Za-z0-9\)\]]\s*(?:[=+*/<>]|\s-\s)\s*){2,}[A-Za-z0-9\(\[])"
+)
+_TABLE_LIST_MARKER_RE = re.compile(
+    r"^(?:[-•*+–—]|\(?[0-9]{1,2}[\)\.]|\(?[a-zđ][\)\.])$",
+    re.IGNORECASE,
+)
 _VIETOCR_SPECIAL_TOKEN_RE = re.compile(r"(?:<pad>|<sos>|<eos>)+")
 _VIETOCR_BUILTIN_VOCAB = (
     "aAàÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬbBcCdDđĐ"
@@ -113,7 +122,7 @@ def _build_builtin_vietocr_config(profile: str) -> dict[str, Any]:
         "dataset": {
             "image_height": 32,
             "image_min_width": 32,
-            "image_max_width": 512,
+            "image_max_width": 1024,
         },
         "predictor": {
             "beamsearch": False,
@@ -204,7 +213,9 @@ def detect_complexity_flags(
     if mean_confidence < 0.78 or low_line_count >= 3:
         flags.append("low_confidence")
 
-    # 2. Dense table: >= 4 horizontal Y-bands each carrying >= 3 aligned short cell boxes
+    # 2. Dense table: >= 4 multi-cell Y-bands (>= 3 effective short cells after filtering list
+    #    markers <= 18 pt left of adjacent box) aligning into >= 3 recurring X-column clusters
+    #    (tolerance <= 22.0 pt, each cluster appearing in >= 3 multi-cell rows).
     sorted_by_y = sorted(lines, key=lambda ln: (ln["bbox_pt"][1] + ln["bbox_pt"][3]) * 0.5)
     bands: list[list[dict[str, Any]]] = []
     for ln in sorted_by_y:
@@ -219,15 +230,46 @@ def detect_complexity_flags(
         if not placed:
             bands.append([ln])
 
-    multi_cell_rows = sum(
-        1
-        for band in bands
-        if len(band) >= 3 and sum(1 for cell in band if len(cell["text_nfc"]) <= 35) >= 3
-    )
-    if multi_cell_rows >= 4:
-        flags.append("dense_table")
+    multi_cell_row_x0s: list[list[float]] = []
+    for band in bands:
+        by_x = sorted(band, key=lambda cell: float(cell["bbox_pt"][0]))
+        effective_short_x0s: list[float] = []
+        for idx, cell in enumerate(by_x):
+            txt = str(cell.get("text_nfc", "")).strip()
+            if (
+                len(txt) <= 4
+                and _TABLE_LIST_MARKER_RE.fullmatch(txt)
+                and idx + 1 < len(by_x)
+                and (float(by_x[idx + 1]["bbox_pt"][0]) - float(cell["bbox_pt"][2])) <= 18.0
+            ):
+                continue
+            if len(txt) <= 35:
+                effective_short_x0s.append(float(cell["bbox_pt"][0]))
+        if len(effective_short_x0s) >= 3:
+            multi_cell_row_x0s.append(effective_short_x0s)
 
-    # 3. Math formula: concentrated math symbols or equation lines
+    if len(multi_cell_row_x0s) >= 4:
+        all_x0 = sorted(x for row in multi_cell_row_x0s for x in row)
+        clusters: list[list[float]] = []
+        for x in all_x0:
+            if clusters and (x - clusters[-1][0]) <= 22.0:
+                clusters[-1].append(x)
+            else:
+                clusters.append([x])
+        cluster_centers = [sum(c) / len(c) for c in clusters]
+        recurring_cols = 0
+        for center in cluster_centers:
+            row_hits = sum(
+                1
+                for row in multi_cell_row_x0s
+                if any(abs(rx - center) <= 22.0 for rx in row)
+            )
+            if row_hits >= 3:
+                recurring_cols += 1
+        if recurring_cols >= 3:
+            flags.append("dense_table")
+
+    # 3. Math formula: concentrated math symbols or explicit equation lines (scaled on dense pages)
     math_symbol_hits = 0
     math_line_hits = 0
     for ln in lines:
@@ -236,7 +278,7 @@ def detect_complexity_flags(
         math_symbol_hits += sym_cnt
         if sym_cnt >= 2 or _MATH_EXPR_RE.search(txt):
             math_line_hits += 1
-    if math_symbol_hits >= 4 or math_line_hits >= 3:
+    if math_symbol_hits >= 4 or math_line_hits >= max(3, math.ceil(0.05 * len(lines))):
         flags.append("math_formula")
 
     return flags
@@ -338,9 +380,10 @@ def _run_mock_ocr_page(
 
     custom_map = _load_mock_text_map()
     if page_num in custom_map:
-        lines = custom_map[page_num]
+        lines = [dict(ln) for ln in custom_map[page_num]]
         for ln in lines:
-            ln["text_nfc"] = vn.normalize_nfc(str(ln["text_nfc"])).strip()
+            ln["text_nfc"] = vn.clean_ocr_line_text_vn(str(ln["text_nfc"]))
+        lines = vn.assign_columns_and_order(lines, w, h)
         mean_conf = (
             round(sum(float(l.get("confidence", 0.95)) for l in lines) / len(lines), 4)
             if lines
@@ -647,6 +690,41 @@ def _canonicalize_upright_quad(pts: list[list[float]]) -> list[list[float]]:
     top = sorted(by_y[:2], key=lambda p: p[0])
     bot = sorted(by_y[2:], key=lambda p: p[0])
     return [top[0], top[1], bot[1], bot[0]]
+
+
+def _compute_padded_crop_box(
+    idx: int,
+    boxes_upright: list[tuple[int, int, int, int]],
+    work_w: int,
+    work_h: int,
+) -> tuple[int, int, int, int]:
+    """Expand upright recognition crop box to protect upper/lower Vietnamese diacritics,
+    clamping top/bottom against 0.45 * vertical_gap to X-overlapping vertical neighbors.
+    """
+    ux0, uy0, ux1, uy1 = boxes_upright[idx]
+    box_h = max(1, uy1 - uy0)
+    pad_y_top = max(3, round(0.18 * box_h))
+    pad_y_bot = max(3, round(0.18 * box_h))
+    pad_x = max(3, round(0.12 * box_h))
+
+    for j, (ox0, oy0, ox1, oy1) in enumerate(boxes_upright):
+        if j == idx:
+            continue
+        if min(ux1, ox1) <= max(ux0, ox0):
+            continue
+        if oy1 <= uy0:
+            vgap = uy0 - oy1
+            pad_y_top = min(pad_y_top, int(math.floor(0.45 * vgap)))
+        elif oy0 >= uy1:
+            vgap = oy0 - uy1
+            pad_y_bot = min(pad_y_bot, int(math.floor(0.45 * vgap)))
+
+    return (
+        max(0, ux0 - pad_x),
+        max(0, uy0 - pad_y_top),
+        min(work_w, ux1 + pad_x),
+        min(work_h, uy1 + pad_y_bot),
+    )
 
 
 def _map_orig_pt_to_upright(
@@ -1040,7 +1118,8 @@ class _RealOpticalEngine:
 
         work_w, work_h = work_img.width, work_img.height
 
-        crops_meta: list[tuple[tuple[float, float], Any, list[float], list[list[float]], float]] = []
+        prepared_boxes: list[tuple[list[list[float]], int | None, float, tuple[int, int, int, int]]] = []
+        boxes_upright: list[tuple[int, int, int, int]] = []
         for pts_raw, cls_ang, cls_score in work_parsed:
             pts_up = _canonicalize_upright_quad(pts_raw)
             xs_u = [p[0] for p in pts_up]
@@ -1051,8 +1130,14 @@ class _RealOpticalEngine:
             uy1 = min(work_h, int(math.ceil(max(ys_u))))
             if (ux1 - ux0) < 2 or (uy1 - uy0) < 2:
                 continue
+            box_u = (ux0, uy0, ux1, uy1)
+            prepared_boxes.append((pts_up, cls_ang, cls_score, box_u))
+            boxes_upright.append(box_u)
 
-            crop = work_img.crop((ux0, uy0, ux1, uy1))
+        crops_meta: list[tuple[tuple[float, float], Any, list[float], list[list[float]], float]] = []
+        for idx, (pts_up, cls_ang, cls_score, (ux0, uy0, ux1, uy1)) in enumerate(prepared_boxes):
+            cx0, cy0, cx1, cy1 = _compute_padded_crop_box(idx, boxes_upright, work_w, work_h)
+            crop = work_img.crop((cx0, cy0, cx1, cy1))
             dx = pts_up[1][0] - pts_up[0][0]
             dy = pts_up[1][1] - pts_up[0][1]
             skew_deg = round(math.degrees(math.atan2(dy, dx)), 2) if (abs(dx) + abs(dy)) > 1e-3 else 0.0
@@ -1068,7 +1153,7 @@ class _RealOpticalEngine:
                 line_rectify_ccw = 180
                 pts_for_orig = [pts_up[2], pts_up[3], pts_up[0], pts_up[1]]
 
-            # Map canonical upright quad back to original PDF page point coordinates
+            # Map canonical unpadded upright quad back to original PDF page point coordinates
             orig_pts_px = [
                 _map_upright_pt_to_orig(p[0], p[1], rectify_ccw, orig_w, orig_h)
                 for p in pts_for_orig
@@ -1118,7 +1203,8 @@ class _RealOpticalEngine:
 
         ordered_lines: list[tuple[tuple[float, float], dict[str, Any]]] = []
         for meta, (text_nfc, conf) in zip(crops_meta, recognized):
-            if not text_nfc:
+            text_clean = vn.clean_ocr_line_text_vn(text_nfc)
+            if not text_clean:
                 continue
             sort_key, _crop, bbox_pt, quad_pt, angle_deg = meta
             ordered_lines.append(
@@ -1128,7 +1214,7 @@ class _RealOpticalEngine:
                         "bbox_pt": bbox_pt,
                         "quad_pt": quad_pt,
                         "angle_deg": angle_deg,
-                        "text_nfc": text_nfc,
+                        "text_nfc": text_clean,
                         "confidence": _clamp_confidence(conf),
                         "column_index": 0,
                     },
@@ -1137,6 +1223,7 @@ class _RealOpticalEngine:
 
         ordered_lines.sort(key=lambda item: item[0])
         lines = [item[1] for item in ordered_lines]
+        lines = vn.assign_columns_and_order(lines, page_w_pt, page_h_pt)
         mean_conf = (
             _clamp_confidence(sum(l["confidence"] for l in lines) / len(lines)) if lines else 1.0
         )

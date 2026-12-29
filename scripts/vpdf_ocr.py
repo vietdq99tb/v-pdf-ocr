@@ -496,6 +496,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             password_env=args.password_env,
             in_place=args.in_place,
             force_ocr=args.force_ocr,
+            chunk_size=args.chunk_size,
         )
     except audit.PdfAuthError as exc:
         cs.emit_json_stdout(
@@ -1246,7 +1247,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--out-text", default=None)
     p_run.add_argument("--profile", choices=["balanced", "accurate"], default="balanced")
     p_run.add_argument("--pages", default=None)
-    p_run.add_argument("--chunk-size", type=int, default=40)
+    p_run.add_argument("--chunk-size", type=int, default=80)
     p_run.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     p_run.add_argument("--batch-size", type=int, default=24)
     p_run.add_argument("--confirm-heavy", action="store_true")

@@ -138,3 +138,42 @@ def test_vision_override_splicing_replaces_flagged_page_cleanly() -> None:
     assert "| Độ chính xác | 99.2% |" in md
     assert "OCR thô bị lỗi bảng" not in txt
     assert "Độ chính xác | 99.2%" in txt
+
+
+def test_us1_v130_first_line_indent_paragraph_break_and_vn_cleanup_export() -> None:
+    """T006 (FR-002, FR-006): First-line-indented paragraphs ('Sinh thái:' with 0 pt extra
+    vertical gap after >= 88%-fill line) MUST split cleanly in both Markdown and TXT exports,
+    applying clean_ocr_line_text_vn() while re-exporting vn.assign_columns_and_order.
+    """
+    import _vn_text as vn
+
+    assert md_exp.assign_columns_and_order is vn.assign_columns_and_order
+
+    lines = [
+        # Column 1 [40..275]: normal wrapped paragraph ending near right edge (fill = 232/235 >= 0.88)
+        _line(40, 120, 275, 132, "Cây gỗ nhỏ , gân bên ﴾4‐5 đôi﴿  nhuy ngắn"),
+        _line(40, 136, 272, 148, "đài hình chuông. hoa trắng ﴾ánh số 765﴿."),
+        # 0 pt extra gap (gap_y == 4.0 pt), marked ONLY by first-line indent (x0=54 vs 40)
+        _line(54, 152, 275, 164, "Sinh thái:  Loài Ma trá Wight mọc ở núi"),
+        _line(40, 168, 240, 180, "cao 5-7mm , 15-20mm ; thoái hoá , vẩy , chuỳ."),
+        # Column 2 [315..550]
+        _line(315, 120, 545, 132, "Cột phải tỷ lệ 4,5 và 1:2 theo tr. 12"),
+        _line(315, 136, 520, 148, "với var. minor trong tự nhiên."),
+    ]
+    entry = _make_entry(1, lines, width_pt=595.0, height_pt=842.0, is_2up=False)
+
+    for fmt in ("md", "txt"):
+        out = md_exp.assemble_document_text([entry], output_format=fmt)
+        assert unicodedata.is_normalized("NFC", out)
+        assert "  " not in out
+        for leak in ("\ufd3e", "\ufd3f", "\u2010", "\u037e", "\u00a0"):
+            assert leak not in out
+
+        # First-line-indented paragraph split cleanly from preceding full-width terminal line
+        assert "(Ảnh số 765).\n\nSinh thái: Loài Ma trá Wight" in out, f"[{fmt}] missing indent break:\n{out}"
+        # Intra-paragraph lines unwrapped cleanly
+        assert "gân bên (4-5 đôi) nhụy ngắn đài hình chuông. Hoa trắng (Ảnh số 765)." in out
+        assert "mọc ở núi cao 5-7mm, 15-20mm; thoái hoá, vẩy, chuỳ." in out
+        # Column 1 strictly before Column 2
+        assert out.index("thoái hoá, vẩy, chuỳ.") < out.index("Cột phải tỷ lệ 4,5 và 1:2 theo tr. 12 với var. minor")
+

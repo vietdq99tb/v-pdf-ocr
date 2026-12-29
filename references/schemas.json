@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://v-pdf-ocr.local/specs/004-bookwide-ocr-alignment/contracts/json-schemas.json",
-  "title": "V-PDF OCR Canonical JSON Contracts (v1.2.0)",
+  "$id": "https://v-pdf-ocr.local/specs/005-text-quality-eta-v130/contracts/json-schemas.json",
+  "title": "V-PDF OCR Canonical JSON Contracts (v1.3.0)",
   "$defs": {
     "SemVer": {
       "type": "string",

@@ -516,7 +516,7 @@ def test_us3_v120_cuda_device_label_and_dense_line_eta_calibration(
         [(72.0, 80.0, "Nội dung ảnh quét A4 kiểm định ETA", 12.0)],
         width=pw,
         height=ph,
-        dpi=150,
+        dpi=200,
     )
 
     normal_pdf = tmp_path / "eta_normal_20lines.pdf"
@@ -550,6 +550,258 @@ def test_us3_v120_cuda_device_label_and_dense_line_eta_calibration(
     assert rep_d["estimates"]["device"] == "cuda"
     ratio = rep_d["estimates"]["seconds_per_ocr_page"] / rep_n["estimates"]["seconds_per_ocr_page"]
     assert 1.85 <= ratio <= 2.15, f"Expected ~2.0x dense-line ETA ratio for 90 vs 20 lines, got {ratio:.3f}"
+
+
+def test_us3_v130_pure_scan_visual_line_density_eta_and_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T013 (FR-007, SC-004): Verify _estimate_scanned_page_visual_lines() (<= 8 stratified
+    72 DPI grayscale renders on pure scanned_image pages, 0 pixmaps on Signal A corrupt_prior_ocr),
+    1-col vs dense 2-col separation, blank/illustration plate immunity, 3-term calibrated
+    estimate_runtime() (±25% on T01/T03 benchmarks + chunk_size sensitivity), and legacy fallback.
+    """
+    from conftest import _render_text_to_png_bytes
+
+    monkeypatch.setenv("VPDF_OCR_MOCK_BACKEND", "1")
+    monkeypatch.setenv("VPDF_MOCK_CUDA", "1")
+    pw, ph = 595.0, 842.0
+
+    # 1. Sparse 1-column pure scan (18 lines/page, 12 pages)
+    sparse_specs = [
+        (60.0, 90.0 + i * 32.0, f"Dòng văn bản thưa số {i + 1} tiếng Việt chuẩn dấu", 11.0)
+        for i in range(18)
+    ]
+    sparse_png = _render_text_to_png_bytes(sparse_specs, width=pw, height=ph, dpi=100)
+    sparse_pdf = tmp_path / "pure_scan_sparse_12p.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(12):
+            p = doc.new_page(width=pw, height=ph)
+            p.insert_image(p.rect, stream=sparse_png)
+        doc.save(str(sparse_pdf), garbage=4, deflate=True)
+
+    # 2. Dense 2-column pure scan (~96 visual lines/page = 48 rows x 2 columns, 12 pages)
+    dense_specs: list[tuple[float, float, str, float]] = []
+    for r in range(48):
+        y = 75.0 + r * 14.5
+        dense_specs.append((42.0, y, f"Cột trái dòng {r + 1} mô tả thực vật", 8.5))
+        dense_specs.append((318.0, y, f"Cột phải dòng {r + 1} sinh thái học", 8.5))
+    dense_png = _render_text_to_png_bytes(dense_specs, width=pw, height=ph, dpi=100)
+    dense_pdf = tmp_path / "pure_scan_dense_2col_12p.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(12):
+            p = doc.new_page(width=pw, height=ph)
+            p.insert_image(p.rect, stream=dense_png)
+        doc.save(str(dense_pdf), garbage=4, deflate=True)
+
+    # 3. Solid illustration plate (giant dark block > 12% page height) -> 0 visual lines, safe fallback
+    plate_png = _render_text_to_png_bytes(
+        [],
+        width=pw,
+        height=ph,
+        dpi=72,
+        accent_box=(80.0, 140.0, 515.0, 680.0),
+        accent_color=(0.15, 0.15, 0.15),
+    )
+    plate_pdf = tmp_path / "pure_scan_plate.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(p.rect, stream=plate_png)
+        doc.save(str(plate_pdf), garbage=4, deflate=True)
+
+    with pymupdf.open(str(sparse_pdf)) as ds, pymupdf.open(str(dense_pdf)) as dd, pymupdf.open(str(plate_pdf)) as dp:
+        v_sparse = audit._estimate_scanned_page_visual_lines(ds[0])
+        v_dense = audit._estimate_scanned_page_visual_lines(dd[0])
+        v_plate = audit._estimate_scanned_page_visual_lines(dp[0])
+        assert 12 <= v_sparse <= 24, f"Expected ~18 sparse lines, got {v_sparse}"
+        assert 75 <= v_dense <= 115, f"Expected ~96 dense 2-col lines, got {v_dense}"
+        assert v_dense >= v_sparse * 3.5
+        assert v_plate == 0
+
+    # Verify probe_pdf caps 72 DPI visual line sampling at <= 8 pages on 12-page pure-scan book
+    # (note classify_page_text_health uses 24 DPI for _page_has_visible_ink, so count dpi==72 calls!)
+    dpi72_calls = {"n": 0}
+    orig_get_pixmap = pymupdf.Page.get_pixmap
+
+    def _counting_pixmap(self: pymupdf.Page, *args: object, **kwargs: object) -> object:
+        if kwargs.get("dpi") == 72:
+            dpi72_calls["n"] += 1
+        return orig_get_pixmap(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pymupdf.Page, "get_pixmap", _counting_pixmap)
+        rep_dense_80 = audit.probe_pdf(dense_pdf, profile="accurate", chunk_size=80)
+    assert dpi72_calls["n"] <= 8, f"Visual line density exceeded 8-page cap: {dpi72_calls['n']}"
+    validate_against_schema(rep_dense_80, "ProbeReport")
+
+    rep_sparse_80 = audit.probe_pdf(sparse_pdf, profile="accurate", chunk_size=80)
+    rep_dense_40 = audit.probe_pdf(dense_pdf, profile="accurate", chunk_size=40)
+    rep_plate = audit.probe_pdf(plate_pdf, profile="accurate", chunk_size=80)
+    validate_against_schema(rep_sparse_80, "ProbeReport")
+    validate_against_schema(rep_dense_40, "ProbeReport")
+    validate_against_schema(rep_plate, "ProbeReport")
+
+    assert rep_dense_80["estimates"]["seconds_per_ocr_page"] > rep_sparse_80["estimates"]["seconds_per_ocr_page"] * 2.0
+    assert rep_dense_40["estimates"]["seconds_per_ocr_page"] > rep_dense_80["estimates"]["seconds_per_ocr_page"]
+    assert rep_plate["estimates"]["seconds_per_ocr_page"] > 0.35
+
+    # 4. Calibrated 3-term estimate_runtime() matches T01 (85.6 l/p -> 7.35 s/p) & T03 (105.1 l/p -> 9.02 s/p) within ±25%
+    est_t01 = audit.estimate_runtime(
+        1676, "accurate", {"cuda_available": True}, area_multiplier=1.0, estimated_lines_per_page=85.6, chunk_size=80
+    )
+    est_t03 = audit.estimate_runtime(
+        654, "accurate", {"cuda_available": True}, area_multiplier=1.0, estimated_lines_per_page=105.1, chunk_size=80
+    )
+    assert abs(est_t01["seconds_per_ocr_page"] - 7.35) / 7.35 <= 0.25
+    assert abs(est_t03["seconds_per_ocr_page"] - 9.02) / 9.02 <= 0.25
+
+    # CPU profiles also scale cleanly & clamp inside [0.35, 30.0]
+    est_cpu = audit.estimate_runtime(
+        10, "accurate", {"cuda_available": False}, area_multiplier=1.0, estimated_lines_per_page=50.0, chunk_size=80
+    )
+    assert est_cpu["device"] == "cpu"
+    assert 0.35 <= est_cpu["seconds_per_ocr_page"] <= 30.0
+
+    # 5. Signal A corrupt_prior_ocr book (6 pages: full-bleed raster scan + >=20 decoded invisible
+    #    render_mode=3 lines/page overflowing > 12 pt on >= 5 pages) MUST incur 0 get_pixmap calls
+    #    (zero Signal B renders AND zero visual line-density renders).
+    from conftest import _write_unicode_lines
+
+    sig_a_pdf = tmp_path / "signal_a_corrupt_6p.pdf"
+    with pymupdf.open() as doc:
+        for p_idx in range(6):
+            p = doc.new_page(width=pw, height=ph)
+            p.insert_image(p.rect, stream=sparse_png)
+            prior_lines = [
+                (60.0, 80.0 + li * 22.0, f"Dòng chữ ẩn trang {p_idx + 1} mục {li + 1} tiếng Việt", 10.0)
+                for li in range(21)
+            ]
+            if p_idx < 5:
+                prior_lines.append((60.0, ph + 35.0, f"Dòng tràn biên trên 12pt trang {p_idx + 1}", 10.0))
+            else:
+                prior_lines.append((60.0, 80.0 + 21 * 22.0, "Dòng hợp lệ trong khung trang sáu", 10.0))
+            _write_unicode_lines(p, prior_lines, render_mode=3)
+        doc.save(str(sig_a_pdf), garbage=4, deflate=True)
+
+    all_pixmap_calls = {"n": 0}
+
+    def _counting_all_pixmaps(self: pymupdf.Page, *args: object, **kwargs: object) -> object:
+        all_pixmap_calls["n"] += 1
+        return orig_get_pixmap(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pymupdf.Page, "get_pixmap", _counting_all_pixmaps)
+        rep_sig_a = audit.probe_pdf(sig_a_pdf, profile="accurate", chunk_size=80)
+    validate_against_schema(rep_sig_a, "ProbeReport")
+    assert rep_sig_a["prior_ocr_misaligned_layer"] is True
+    assert rep_sig_a["routing_summary"]["corrupt_prior_ocr"] == 6
+    assert all_pixmap_calls["n"] == 0, (
+        f"Signal A corrupt_prior_ocr book must perform 0 pixmap renders, got {all_pixmap_calls['n']}"
+    )
+
+
+def test_us3_v130_signal_b_dark_crimson_cover_local_contrast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_vpdf_env: dict[str, Path]
+) -> None:
+    """T013 (FR-010): Signal B (_signal_b_page_alignment_check) MUST use 3 px perimeter-ring
+    local contrast for BOTH Check B1 (word ink hit) and Check B2 (line overhang) on dark crimson
+    covers (RGB(134, 25, 31)), plus solid-dark blank immunity.
+    """
+    from conftest import _write_unicode_lines
+
+    monkeypatch.setenv("VPDF_OCR_MOCK_BACKEND", "1")
+    pw, ph = 595.0, 842.0
+    crimson = (134.0 / 255.0, 25.0 / 255.0, 31.0 / 255.0)
+    white = (1.0, 1.0, 1.0)
+
+    title_specs = [
+        (72.0, 140.0, "TỪ ĐIỂN THỰC VẬT HỌC VIỆT NAM TẬP MỘT", 15.0),
+        (72.0, 175.0, "NHÀ XUẤT BẢN KHOA HỌC VÀ KỸ THUẬT HÀ NỘI", 14.0),
+        (72.0, 210.0, "CÔNG TRÌNH NGHIÊN CỨU PHÂN LOẠI THỰC VẬT", 13.0),
+    ]
+
+    # Render dark crimson cover with bright white title into a raster PNG
+    vec = pymupdf.open()
+    vp = vec.new_page(width=pw, height=ph)
+    vp.draw_rect(vp.rect, color=None, fill=crimson)
+    _write_unicode_lines(vp, title_specs, render_mode=0, color=white)
+    cover_png = vp.get_pixmap(dpi=120, alpha=False).tobytes("png")
+    vec.close()
+
+    # 1. Aligned invisible OCR layer over bright white title on dark crimson cover -> PASS (not misaligned)
+    p_aligned = tmp_path / "dark_cover_aligned.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        pg.insert_image(pg.rect, stream=cover_png)
+        _write_unicode_lines(pg, title_specs, render_mode=3)
+        doc.save(str(p_aligned), garbage=4, deflate=True)
+
+    rep_al = audit.probe_pdf(p_aligned)
+    validate_against_schema(rep_al, "ProbeReport")
+    assert rep_al["prior_ocr_misaligned_layer"] is False
+    assert rep_al["routing_summary"]["clean_unicode"] == 1
+
+    # 2. Misaligned >= 20-word invisible OCR placed on uniform empty dark crimson bottom half -> Signal B1 catches it!
+    p_mis_b1 = tmp_path / "dark_cover_misaligned_b1.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        pg.insert_image(pg.rect, stream=cover_png)
+        _write_unicode_lines(
+            pg,
+            [
+                (72.0, 560.0, "Một hai ba bốn năm sáu bảy tám chín mười mười một mười hai", 12.0),
+                (72.0, 595.0, "Văn bản ẩn đặt lệch hoàn toàn trên vùng bìa đỏ sẫm trống không có chữ", 12.0),
+            ],
+            render_mode=3,
+        )
+        doc.save(str(p_mis_b1), garbage=4, deflate=True)
+
+    rep_b1 = audit.probe_pdf(p_mis_b1)
+    validate_against_schema(rep_b1, "ProbeReport")
+    assert rep_b1["prior_ocr_misaligned_layer"] is True
+    assert rep_b1["routing_summary"]["corrupt_prior_ocr"] == 1
+
+    # 3. Signal B2 on dark crimson cover: short white title on left, invisible line stretched far right into dark empty area
+    short_title = [
+        (72.0, 140.0 + i * 32.0, f"TIÊU ĐỀ NGẮN {i + 1}", 14.0)
+        for i in range(4)
+    ]
+    vec2 = pymupdf.open()
+    vp2 = vec2.new_page(width=pw, height=ph)
+    vp2.draw_rect(vp2.rect, color=None, fill=crimson)
+    _write_unicode_lines(vp2, short_title, render_mode=0, color=white)
+    short_cover_png = vp2.get_pixmap(dpi=120, alpha=False).tobytes("png")
+    vec2.close()
+
+    p_mis_b2 = tmp_path / "dark_cover_misaligned_b2.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        pg.insert_image(pg.rect, stream=short_cover_png)
+        _write_unicode_lines(
+            pg,
+            [
+                (72.0, 140.0 + i * 32.0, f"TIÊU ĐỀ NGẮN {i + 1} KÉO DÀI QUÁ XA SANG VÙNG NỀN ĐỎ SẪM TRỐNG", 14.0)
+                for i in range(4)
+            ],
+            render_mode=3,
+        )
+        doc.save(str(p_mis_b2), garbage=4, deflate=True)
+
+    rep_b2 = audit.probe_pdf(p_mis_b2)
+    validate_against_schema(rep_b2, "ProbeReport")
+    assert rep_b2["prior_ocr_misaligned_layer"] is True
+    assert rep_b2["routing_summary"]["corrupt_prior_ocr"] == 1
+
+    # 4. Solid uniform dark crimson blank page -> blank guard returns (False, False, False)
+    vec3 = pymupdf.open()
+    vp3 = vec3.new_page(width=pw, height=ph)
+    vp3.draw_rect(vp3.rect, color=None, fill=crimson)
+    solid_dark_png = vp3.get_pixmap(dpi=72, alpha=False).tobytes("png")
+    vec3.close()
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        pg.insert_image(pg.rect, stream=solid_dark_png)
+        assert audit._signal_b_page_alignment_check(pg, []) == (False, False, False)
+
 
 
 

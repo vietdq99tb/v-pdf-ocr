@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 # Canonical release version & exit codes aligned with V-PDF family contract
-TOOL_VERSION = "1.2.0"
+TOOL_VERSION = "1.3.0"
 
 EXIT_OK = 0
 EXIT_INVALID_INPUT = 2

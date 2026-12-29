@@ -33,7 +33,9 @@ _HEADING_L2_RE = re.compile(
 )
 _HEADING_L3_RE = re.compile(r"^\d+\.\d+\.\d+\.?\s+\S")
 _LIST_ITEM_RE = re.compile(r"^(?:[-•*+–—]\s+|\(?[a-zđ0-9]{1,3}[\)\.]\s+)", re.IGNORECASE)
-_TERMINAL_PUNCT_RE = re.compile(r"[.!?…:\"]\s*$")
+
+# Re-export shared 2-column reading-order helper from _vn_text for caller compatibility
+assign_columns_and_order = vn.assign_columns_and_order
 
 
 def _line_height(line: dict[str, Any]) -> float:
@@ -44,11 +46,6 @@ def _line_height(line: dict[str, Any]) -> float:
 def _line_mid_y(line: dict[str, Any]) -> float:
     b = line["bbox_pt"]
     return (float(b[1]) + float(b[3])) * 0.5
-
-
-def _line_mid_x(line: dict[str, Any]) -> float:
-    b = line["bbox_pt"]
-    return (float(b[0]) + float(b[2])) * 0.5
 
 
 def _is_in_chrome_band(line: dict[str, Any], height_pt: float) -> bool:
@@ -97,72 +94,6 @@ def _detect_recurring_chrome_keys(
     return {k for k, cnt in page_key_counts.items() if cnt >= threshold}
 
 
-def assign_columns_and_order(
-    lines: list[dict[str, Any]],
-    width_pt: float,
-    height_pt: float,
-) -> list[dict[str, Any]]:
-    """Detect 2-up / two-column vertical gutter via X-projection valley and order 0 -> 1 -> 2."""
-    if not lines:
-        return []
-
-    working = [dict(ln) for ln in lines]
-    body = [ln for ln in working if not _is_in_chrome_band(ln, height_pt)]
-    if len(body) < 4 or width_pt <= 0:
-        for ln in working:
-            ln["column_index"] = 0
-        working.sort(key=lambda ln: (ln["bbox_pt"][1], ln["bbox_pt"][0]))
-        return working
-
-    # Scan candidate split positions across [0.38 * width_pt, 0.62 * width_pt]
-    best_split: float | None = None
-    best_cross = len(body) + 1
-    best_balance = 1.0
-    steps = 25
-    x_lo = 0.38 * width_pt
-    x_hi = 0.62 * width_pt
-    for step in range(steps):
-        cand_x = x_lo + (x_hi - x_lo) * (step / max(1, steps - 1))
-        crossing = 0
-        left_cnt = 0
-        right_cnt = 0
-        for ln in body:
-            bx0, _, bx1, _ = ln["bbox_pt"]
-            if bx0 < cand_x - 2.0 and bx1 > cand_x + 2.0:
-                crossing += 1
-            elif bx1 <= cand_x + 4.0:
-                left_cnt += 1
-            else:
-                right_cnt += 1
-        cross_ratio = crossing / len(body)
-        left_ratio = left_cnt / len(body)
-        right_ratio = right_cnt / len(body)
-        if cross_ratio < 0.03 and left_ratio >= 0.25 and right_ratio >= 0.25:
-            balance = abs(cand_x / width_pt - 0.5)
-            if crossing < best_cross or (crossing == best_cross and balance < best_balance):
-                best_cross = crossing
-                best_balance = balance
-                best_split = cand_x
-
-    if best_split is None:
-        for ln in working:
-            ln["column_index"] = 0
-        working.sort(key=lambda ln: (ln["bbox_pt"][1], ln["bbox_pt"][0]))
-        return working
-
-    for ln in working:
-        bx0, _, bx1, _ = ln["bbox_pt"]
-        if bx0 < best_split - 2.0 and bx1 > best_split + 2.0:
-            ln["column_index"] = 0
-        elif _line_mid_x(ln) < best_split:
-            ln["column_index"] = 1
-        else:
-            ln["column_index"] = 2
-
-    working.sort(key=lambda ln: (int(ln["column_index"]), ln["bbox_pt"][1], ln["bbox_pt"][0]))
-    return working
-
-
 def _heading_level(text: str, height: float, median_h: float) -> int:
     s = text.strip()
     if not s or len(s) > 140:
@@ -188,8 +119,9 @@ def _merge_column_lines(
     if not col_lines:
         return []
 
+    xs0 = sorted(float(ln["bbox_pt"][0]) for ln in col_lines)
+    min_left = xs0[min(len(xs0) - 1, len(xs0) // 10)]
     max_right = max(float(ln["bbox_pt"][2]) for ln in col_lines)
-    min_left = min(float(ln["bbox_pt"][0]) for ln in col_lines)
     col_width = max(1.0, max_right - min_left)
 
     blocks: list[str] = []
@@ -200,13 +132,13 @@ def _merge_column_lines(
         nonlocal cur_parts
         if cur_parts:
             merged = " ".join(cur_parts)
-            merged = re.sub(r"\s{2,}", " ", merged).strip()
+            merged = vn.clean_ocr_line_text_vn(merged)
             if merged:
-                blocks.append(vn.normalize_nfc(merged))
+                blocks.append(merged)
             cur_parts = []
 
     for ln in col_lines:
-        txt = vn.normalize_nfc(str(ln.get("text_nfc", ""))).strip()
+        txt = vn.clean_ocr_line_text_vn(str(ln.get("text_nfc", "")))
         if not txt:
             continue
         lh = _line_height(ln)
@@ -232,15 +164,15 @@ def _merge_column_lines(
             prev_line = ln
             continue
 
-        prev_b = prev_line["bbox_pt"]
-        cur_b = ln["bbox_pt"]
-        gap_y = float(cur_b[1]) - float(prev_b[3])
         prev_txt = cur_parts[-1]
-        prev_fill = (float(prev_b[2]) - min_left) / col_width
-
-        should_break = (
-            gap_y > max(12.0, 1.55 * median_h)
-            or (bool(_TERMINAL_PUNCT_RE.search(prev_txt)) and prev_fill < 0.88)
+        should_break = vn.should_break_paragraph(
+            prev_line,
+            ln,
+            min_left,
+            col_width,
+            median_h,
+            prev_txt=prev_txt,
+            cur_txt=txt,
         )
         if should_break:
             _flush()
@@ -303,7 +235,7 @@ def assemble_document_text(
         # Filter recurring running headers/footers and standalone page numbers
         filtered: list[dict[str, Any]] = []
         for ln in raw_lines:
-            txt = vn.normalize_nfc(str(ln.get("text_nfc", ""))).strip()
+            txt = vn.clean_ocr_line_text_vn(str(ln.get("text_nfc", "")))
             if not txt:
                 continue
             in_chrome = _is_in_chrome_band(ln, h_pt)

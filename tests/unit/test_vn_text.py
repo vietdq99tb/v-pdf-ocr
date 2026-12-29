@@ -318,3 +318,110 @@ def test_us1_v120_invisible_prior_ocr_vs_visible_full_bleed_and_texttrace_guard(
         assert trace_calls["n"] == 0
 
 
+def test_us2_v130_clean_ocr_line_text_vn_repairs_and_scientific_immunity() -> None:
+    """T010 (FR-006): Verify deterministic CMap leak recovery, punctuation/whitespace normalization,
+    abbreviation-safe sentence capitalization, whole-word case-preserving 'nhuy' -> 'nhụy' and
+    '(ánh số N)' -> '(Ảnh số N)', and 100% immunity for Latin/ethnic/traditional/unit tokens.
+    """
+    # 1. CMap leak recovery & whitespace/punctuation cleanup
+    assert vn.clean_ocr_line_text_vn("Gân bên ﴾4‐5 đôi﴿\u00a0\u00a0và\u00a015\u201120mm\u037e  5\u00ad7mm .") == (
+        "Gân bên (4-5 đôi) và 15-20mm; 5-7mm."
+    )
+    assert vn.clean_ocr_line_text_vn("Lá ,  hoa ;  quả :  nhỏ ( 4-5 đôi ) [ 1 ] .") == (
+        "Lá, hoa; quả: nhỏ (4-5 đôi) [1]."
+    )
+    assert vn.clean_ocr_line_text_vn("Lá,hoa;quả:nhỏ") == "Lá, hoa; quả: nhỏ"
+
+    # 2. Preserves decimals (4,5), ratios (1:2), ranges (5-7mm, 15-20mm)
+    assert vn.clean_ocr_line_text_vn("Độ dài 4,5 cm, tỷ lệ 1:2, kích thước 5-7mm và 15-20mm.") == (
+        "Độ dài 4,5 cm, tỷ lệ 1:2, kích thước 5-7mm và 15-20mm."
+    )
+
+    # 3. Unambiguous sentence-initial capitalization after '. '
+    assert vn.clean_ocr_line_text_vn("Cây gỗ nhỏ. hoa màu trắng. đài tồn tại.") == (
+        "Cây gỗ nhỏ. Hoa màu trắng. Đài tồn tại."
+    )
+    assert vn.clean_ocr_line_text_vn("Cánh dài 5-7mm. nhuy ngắn hơn đài.") == (
+        "Cánh dài 5-7mm. Nhụy ngắn hơn đài."
+    )
+
+    # 4. Abbreviation-safe sentence capitalization (must NOT capitalize after abbreviations / initials / digits)
+    abbrev_cases = [
+        "Xem tr. 12 và tr. đầu sách.",
+        "Tại tp. hồ chí minh có mẫu vật.",
+        "Báo cáo của ts. nguyễn và ths. trần.",
+        "Nhóm gs. lê, pgs. phạm, bs. đỗ, ds. bùi, ks. vũ.",
+        "Ghi chú vd. cây bụi, v.v. và các loài khác.",
+        "Ký hiệu đv. đo và st. mới.",
+        "Loài Maesa sp. nov. và var. minor, subsp. indica.",
+        "Đối chiếu cf. hình vẽ và L. f. mô tả gốc.",
+        "Tác giả A. de Candolle phân loại.",
+        "1. phân loại thực vật học.",
+    ]
+    for sample in abbrev_cases:
+        assert vn.clean_ocr_line_text_vn(sample) == sample, f"Mutated abbreviation case: {sample!r}"
+
+    # 5. Case-preserving whole-word 'nhuy' -> 'nhụy' & '(ánh số N)' -> '(Ảnh số N)'
+    assert vn.clean_ocr_line_text_vn("nhuy ngắn, Nhuy dài, NHUY đực; nhuyễn thể không đổi.") == (
+        "nhụy ngắn, Nhụy dài, NHỤY đực; nhuyễn thể không đổi."
+    )
+    assert vn.clean_ocr_line_text_vn("Xem ﴾ánh số 765﴿ và (anh so 12) và (Ảnh số 42).") == (
+        "Xem (Ảnh số 765) và (Ảnh số 12) và (Ảnh số 42)."
+    )
+
+    # 6. 100% preservation of Latin scientific names, ethnic names, traditional tone placements, units
+    untouched = "Ma trá Wight, Maesa wightiana, thoái hoá, vẩy, chuỳ, 5-7mm, 15-20mm, 4,5, tr. 12, var. minor."
+    cleaned = vn.clean_ocr_line_text_vn(untouched)
+    assert cleaned == untouched
+    assert unicodedata.is_normalized("NFC", cleaned)
+    # Idempotent
+    assert vn.clean_ocr_line_text_vn(cleaned) == cleaned
+
+
+def test_us2_v130_shared_assign_columns_and_should_break_paragraph_edge_cases() -> None:
+    """T010 (FR-001, FR-002): Verify assign_columns_and_order() full-page fallback when
+    len(body) < 4 and len(working) >= 4, single-column fallback, and should_break_paragraph()
+    first-line indent floor (max(6.0, 0.85 * median_h)).
+    """
+    # 1. Full-page fallback: 4 lines all inside top 12% band (y in [20..60] of 842pt) still split into 2 columns!
+    top_only_2col = [
+        {"bbox_pt": [40.0, 20.0, 250.0, 32.0], "text_nfc": "Trái 1", "column_index": 0},
+        {"bbox_pt": [320.0, 20.0, 540.0, 32.0], "text_nfc": "Phải 1", "column_index": 0},
+        {"bbox_pt": [40.0, 40.0, 250.0, 52.0], "text_nfc": "Trái 2", "column_index": 0},
+        {"bbox_pt": [320.0, 40.0, 540.0, 52.0], "text_nfc": "Phải 2", "column_index": 0},
+    ]
+    ordered = vn.assign_columns_and_order(top_only_2col, 595.0, 842.0)
+    assert [ln["text_nfc"] for ln in ordered] == ["Trái 1", "Trái 2", "Phải 1", "Phải 2"]
+    assert [ln["column_index"] for ln in ordered] == [1, 1, 2, 2]
+
+    # 2. Single-column fallback when lines cross the central gutter
+    single_col = [
+        {"bbox_pt": [50.0, 120.0 + i * 20.0, 540.0, 132.0 + i * 20.0], "text_nfc": f"Dòng {i}", "column_index": 0}
+        for i in range(5)
+    ]
+    ordered_sc = vn.assign_columns_and_order(single_col, 595.0, 842.0)
+    assert all(ln["column_index"] == 0 for ln in ordered_sc)
+
+    # 3. should_break_paragraph() small-typography floor: median_h=6.0 -> floor max(6.0, 5.1) == 6.0
+    prev_full = {"bbox_pt": [40.0, 100.0, 272.0, 106.0], "text_nfc": "kết thúc câu sát biên phải.", "column_index": 1}
+    cur_small_indent = {"bbox_pt": [45.5, 108.0, 270.0, 114.0], "text_nfc": "Sinh thái: chưa đủ 6pt", "column_index": 1}
+    cur_exact_floor = {"bbox_pt": [46.0, 108.0, 270.0, 114.0], "text_nfc": "Sinh thái: đủ ngưỡng 6pt", "column_index": 1}
+    assert vn.should_break_paragraph(prev_full, cur_small_indent, 40.0, 235.0, 6.0) is False
+    assert vn.should_break_paragraph(prev_full, cur_exact_floor, 40.0, 235.0, 6.0) is True
+
+    # Without terminal punct on prev_line: uppercase colon label STILL breaks on indent, lowercase continuation does NOT
+    prev_no_punct = {"bbox_pt": [40.0, 100.0, 272.0, 106.0], "text_nfc": "mô tả chưa chấm cuối dòng", "column_index": 1}
+    cur_lower_indent = {"bbox_pt": [54.0, 108.0, 270.0, 114.0], "text_nfc": "và tiếp nối chữ thường", "column_index": 1}
+    assert vn.should_break_paragraph(prev_no_punct, cur_exact_floor, 40.0, 235.0, 6.0) is True
+    assert vn.should_break_paragraph(prev_no_punct, cur_lower_indent, 40.0, 235.0, 6.0) is False
+
+    # Column switch, vertical gap, heading, list item
+    cur_col2 = {"bbox_pt": [315.0, 100.0, 540.0, 106.0], "text_nfc": "cột hai", "column_index": 2}
+    assert vn.should_break_paragraph(prev_no_punct, cur_col2, 40.0, 235.0, 12.0) is True
+    cur_vgap = {"bbox_pt": [40.0, 130.0, 240.0, 142.0], "text_nfc": "cách dọc lớn", "column_index": 1}
+    assert vn.should_break_paragraph(prev_no_punct, cur_vgap, 40.0, 235.0, 12.0) is True
+    assert vn.should_break_paragraph(prev_no_punct, cur_lower_indent, 40.0, 235.0, 12.0, is_heading=True) is True
+    assert vn.should_break_paragraph(prev_no_punct, cur_lower_indent, 40.0, 235.0, 12.0, is_list_item=True) is True
+
+
+

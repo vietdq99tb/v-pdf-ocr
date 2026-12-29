@@ -14,7 +14,9 @@ from __future__ import annotations
 import functools
 import math
 import os
+import re
 import shutil
+import statistics
 import sys
 import tempfile
 import unicodedata
@@ -29,11 +31,75 @@ import _vn_text as vn
 
 
 _FONT_SELF_TEST_PROBE = "Tiếng Việt ắ ặ ể ỗ ự đ ; : , . - ( ) / 0123"
+_ASCII_94_PROBE = "".join(chr(cp) for cp in range(0x21, 0x7F))
+_VN_134_PROBE = (
+    "àÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬ"
+    "đĐ"
+    "èÈẻẺẽẼéÉẹẸêÊềỀểỂễỄếẾệỆ"
+    "ìÌỉỈĩĨíÍịỊ"
+    "òÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢ"
+    "ùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰ"
+    "ỳỲỷỶỹỸýÝỵỴ"
+)
+_PDF_LIST_ITEM_RE = re.compile(r"^(?:[-•*+–—]\s+|\(?[a-zđ0-9]{1,3}[\)\.]\s+)", re.IGNORECASE)
+
+
+def _split_ascii_runs(word: str) -> list[tuple[bool, str]]:
+    """Split a word into contiguous (is_ascii, segment) runs for hybrid helv + TrueType rendering."""
+    if not word:
+        return []
+    runs: list[tuple[bool, str]] = []
+    cur_is_ascii = ord(word[0]) < 128
+    start = 0
+    for idx in range(1, len(word)):
+        is_asc = ord(word[idx]) < 128
+        if is_asc != cur_is_ascii:
+            runs.append((cur_is_ascii, word[start:idx]))
+            start = idx
+            cur_is_ascii = is_asc
+    runs.append((cur_is_ascii, word[start:]))
+    return runs
+
+
+def _hybrid_word_length(
+    word: str,
+    ascii_font: pymupdf.Font,
+    vn_font: pymupdf.Font,
+    fontsize: float,
+) -> float:
+    """Measure rendered advance width of a word under hybrid Base-14 helv + Vietnamese TrueType."""
+    total = 0.0
+    for is_asc, seg in _split_ascii_runs(word):
+        f = ascii_font if is_asc else vn_font
+        total += f.text_length(seg, fontsize=fontsize)
+    return total
+
+
+def _append_hybrid_word(
+    tw: pymupdf.TextWriter,
+    x: float,
+    baseline_y: float,
+    word: str,
+    ascii_font: pymupdf.Font,
+    vn_font: pymupdf.Font,
+    fontsize: float,
+) -> float:
+    """Append a single word flush using Base-14 helv for ASCII (<128) and vn_font for non-ASCII (>=128)."""
+    cur_x = x
+    for is_asc, seg in _split_ascii_runs(word):
+        f = ascii_font if is_asc else vn_font
+        tw.append((cur_x, baseline_y), seg, font=f, fontsize=fontsize)
+        cur_x += f.text_length(seg, fontsize=fontsize)
+    return cur_x - x
 
 
 @functools.lru_cache(maxsize=32)
 def _font_passes_nfc_cmap_self_test(font_path: str) -> tuple[bool, str]:
-    """Verify via in-memory TextWriter round-trip that font preserves NFC, ';' (U+003B), and zero U+037E/\\xa0."""
+    """Two-stage in-memory TextWriter round-trip self-test:
+    Stage A: Verifies Vietnamese glyph coverage and pure-TTF ';' / NFC CMap health (rejects broken legacy fonts).
+    Stage B: Verifies exact 1:1 round-trip string equality across all 94 printable ASCII chars (0x21..0x7E)
+             and all 134 Vietnamese NFC letters under hybrid Base-14 helv + TrueType rendering.
+    """
     doc: pymupdf.Document | None = None
     try:
         font = pymupdf.Font(fontfile=font_path)
@@ -41,31 +107,72 @@ def _font_passes_nfc_cmap_self_test(font_path: str) -> tuple[bool, str]:
             if font.has_glyph(ord(ch)) <= 0:
                 return False, f"thiếu glyph tiếng Việt '{ch}' (U+{ord(ch):04X})"
 
-        space_font = pymupdf.Font("helv")
+        ascii_font = pymupdf.Font("helv")
         doc = pymupdf.open()
-        page = doc.new_page(width=595.0, height=100.0)
-        tw = pymupdf.TextWriter(page.rect)
-        words = _FONT_SELF_TEST_PROBE.split()
-        cur_x = 20.0
-        for idx, word in enumerate(words):
-            tw.append((cur_x, 50.0), word, font=font, fontsize=12.0)
-            w_len = font.text_length(word, fontsize=12.0)
-            if idx < len(words) - 1:
-                tw.append((cur_x + w_len, 50.0), " ", font=space_font, fontsize=12.0)
-            cur_x += w_len + 6.0
-        tw.write_text(page, render_mode=3)
-        extracted = page.get_text("text")
 
-        if "\u037e" in extracted:
+        # Stage A: Pure-TTF probe rejecting broken legacy fonts (e.g. arial.ttf ';' -> U+037E or \xa0)
+        page_a = doc.new_page(width=595.0, height=100.0)
+        tw_a = pymupdf.TextWriter(page_a.rect)
+        words_a = _FONT_SELF_TEST_PROBE.split()
+        cur_x = 20.0
+        for idx, word in enumerate(words_a):
+            tw_a.append((cur_x, 50.0), word, font=font, fontsize=12.0)
+            w_len = font.text_length(word, fontsize=12.0)
+            if idx < len(words_a) - 1:
+                tw_a.append((cur_x + w_len, 50.0), " ", font=ascii_font, fontsize=12.0)
+            cur_x += w_len + 6.0
+        tw_a.write_text(page_a, render_mode=3)
+        extracted_a = page_a.get_text("text")
+
+        if "\u037e" in extracted_a:
             return False, "ánh xạ sai dấu ';' (U+003B) thành U+037E (Greek question mark)"
-        if ";" not in extracted:
+        if ";" not in extracted_a:
             return False, "không giữ được dấu chấm phẩy ';' (U+003B) khi trích xuất"
-        if "\u00a0" in extracted:
+        if "\u00a0" in extracted_a:
             return False, "phát hiện khoảng trắng không ngắt U+00A0 (\\xa0) trong CMap"
-        if not unicodedata.is_normalized("NFC", extracted):
+        if not unicodedata.is_normalized("NFC", extracted_a):
             return False, "văn bản trích xuất không chuẩn Unicode NFC"
-        if "Tiếng" not in extracted or "đ" not in extracted:
+        if "Tiếng" not in extracted_a or "đ" not in extracted_a:
             return False, "mất ký tự tiếng Việt chuẩn NFC khi trích xuất ngược"
+
+        # Stage B: Full 94 printable ASCII + 134 Vietnamese NFC 1:1 round-trip under hybrid rendering
+        for ch in _VN_134_PROBE:
+            if ord(ch) >= 128 and font.has_glyph(ord(ch)) <= 0:
+                return False, f"thiếu glyph tiếng Việt '{ch}' (U+{ord(ch):04X})"
+
+        probe_chunks = [
+            _ASCII_94_PROBE[:47],
+            _ASCII_94_PROBE[47:],
+            _VN_134_PROBE[:67],
+            _VN_134_PROBE[67:],
+        ]
+        page_b = doc.new_page(width=900.0, height=200.0)
+        tw_b = pymupdf.TextWriter(page_b.rect)
+        y_b = 40.0
+        for chunk in probe_chunks:
+            _append_hybrid_word(tw_b, 20.0, y_b, chunk, ascii_font, font, 10.0)
+            y_b += 30.0
+        tw_b.write_text(page_b, render_mode=3)
+        extracted_b = page_b.get_text("text")
+
+        for leak_ch, label in (
+            ("\ufd3e", "U+FD3E '﴾'"),
+            ("\ufd3f", "U+FD3F '﴿'"),
+            ("\u2010", "U+2010 '‐'"),
+            ("\u2011", "U+2011"),
+            ("\u00ad", "U+00AD"),
+            ("\u037e", "U+037E ';'"),
+            ("\u00a0", "U+00A0"),
+        ):
+            if leak_ch in extracted_b:
+                return False, f"phát hiện rò rỉ CMap ký tự {label} trong kiểm tra hybrid"
+        if not unicodedata.is_normalized("NFC", extracted_b):
+            return False, "văn bản hybrid trích xuất không chuẩn Unicode NFC"
+
+        expected_compact = "".join(probe_chunks)
+        extracted_compact = "".join(extracted_b.split())
+        if extracted_compact != expected_compact:
+            return False, "kiểm tra 1:1 94 ký tự ASCII + 134 ký tự tiếng Việt NFC không khớp tuyệt đối"
         return True, ""
     except Exception as exc:
         return False, f"lỗi kiểm tra phông: {exc}"
@@ -286,35 +393,82 @@ def embed_invisible_text_lines(
 ) -> int:
     """Embed word-spaced Unicode NFC text lines (default render_mode=3 invisible) on a PyMuPDF page.
 
-    Uses per-word placement with guaranteed minimum gap s_min = 0.30 * fs and proportional
-    linear scaling when W_req > W_t, preventing both arial.ttf \\xa0 CMap bugs and word merging.
+    - Applies conservative deterministic Vietnamese post-OCR normalization (vn.clean_ocr_line_text_vn)
+      and 2-column reading-order sorting (vn.assign_columns_and_order: 0 -> 1 -> 2).
+    - Uses hybrid Base-14 helv (ASCII <128) + verified Vietnamese TrueType (non-ASCII >=128)
+      rendering to guarantee 1:1 round-trip across all 94 printable ASCII + 134 Vietnamese chars.
+    - Centers explicit ' ' inside capped justified gaps (gap <= sp_w + 0.44 * fs) so standard PDF
+      viewers synthesize zero duplicate spaces ('  ') while keeping >= 98% word-to-ink alignment.
+    - Flushes an independent TextWriter (BT ... ET stream) per column, per paragraph block
+      (via vn.should_break_paragraph, including first-line indent), and per rotated line.
     """
     if not lines:
         return 0
 
+    cleaned_lines: list[dict[str, Any]] = []
+    for line in lines:
+        bbox = line.get("bbox_pt")
+        if not bbox or len(bbox) != 4:
+            continue
+        text_nfc = vn.clean_ocr_line_text_vn(str(line.get("text_nfc", "")))
+        if not text_nfc or not text_nfc.split():
+            continue
+        cleaned_lines.append({**line, "text_nfc": text_nfc})
+
+    if not cleaned_lines:
+        return 0
+
     fpath = font_path or resolve_vietnamese_font_path()
-    font = pymupdf.Font(fontfile=fpath)
-    # Base-14 Helvetica space glyph always maps cleanly to ASCII U+0020 (never \xa0) and prevents
-    # MuPDF stext from merging adjacent words ending in U+1E00-U+1EFF stacked Vietnamese glyphs.
-    space_font = pymupdf.Font("helv")
-    horizontal_tw = pymupdf.TextWriter(page.rect)
-    has_horizontal = False
-    embedded_count = 0
+    vn_font = pymupdf.Font(fontfile=fpath)
+    ascii_font = pymupdf.Font("helv")
+
+    page_rect = pymupdf.Rect(page.rect)
+    ordered = vn.assign_columns_and_order(
+        cleaned_lines, float(page_rect.width), float(page_rect.height)
+    )
+
+    horiz_heights = [
+        max(1.0, float(ln["bbox_pt"][3]) - float(ln["bbox_pt"][1]))
+        for ln in ordered
+        if abs(float(ln.get("angle_deg", 0.0))) <= 1.5
+    ]
+    median_h = float(statistics.median(horiz_heights)) if horiz_heights else 12.0
+
+    col_bounds: dict[int, tuple[float, float]] = {}
+    for col_idx in (0, 1, 2):
+        c_lines = [
+            ln
+            for ln in ordered
+            if int(ln.get("column_index", 0)) == col_idx
+            and abs(float(ln.get("angle_deg", 0.0))) <= 1.5
+        ]
+        if c_lines:
+            xs0 = sorted(float(ln["bbox_pt"][0]) for ln in c_lines)
+            c_min_left = xs0[min(len(xs0) - 1, len(xs0) // 10)]
+            c_max_right = max(float(ln["bbox_pt"][2]) for ln in c_lines)
+            col_bounds[col_idx] = (c_min_left, max(1.0, c_max_right - c_min_left))
+
     write_kwargs: dict[str, Any] = {"render_mode": render_mode}
     if render_mode == 0:
         write_kwargs["color"] = (0.0, 0.0, 0.0)
 
-    for line in lines:
-        text_nfc = vn.normalize_nfc(str(line.get("text_nfc", ""))).strip()
-        if not text_nfc:
-            continue
+    cur_tw: pymupdf.TextWriter | None = None
+    prev_h_line: dict[str, Any] | None = None
+    embedded_count = 0
+
+    def _flush_cur() -> None:
+        nonlocal cur_tw
+        if cur_tw is not None:
+            cur_tw.write_text(page, **write_kwargs)
+            cur_tw = None
+
+    for line in ordered:
+        text_nfc = str(line["text_nfc"])
         words = text_nfc.split()
         if not words:
             continue
 
-        bbox = line.get("bbox_pt")
-        if not bbox or len(bbox) != 4:
-            continue
+        bbox = line["bbox_pt"]
         x0, y0, x1, y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
         angle_deg = float(line.get("angle_deg", 0.0))
         abs_ang = abs(angle_deg)
@@ -330,50 +484,83 @@ def embed_invisible_text_lines(
 
         fs = h
         s_min = 0.30 * fs
-        w_words = sum(font.text_length(w, fontsize=fs) for w in words)
+        w_words = sum(_hybrid_word_length(w, ascii_font, vn_font, fs) for w in words)
         k = len(words)
         w_req = w_words + (k - 1) * s_min
         if w_req > w_t and w_req > 0.0:
             scale = w_t / w_req
             fs = max(1.0, fs * scale)
             s_min = 0.30 * fs
-            w_words = sum(font.text_length(w, fontsize=fs) for w in words)
+            w_words = sum(_hybrid_word_length(w, ascii_font, vn_font, fs) for w in words)
 
+        sp_w = ascii_font.text_length(" ", fontsize=fs)
         if k > 1:
-            gap = max(0.30 * fs, (w_t - w_words) / (k - 1))
+            raw_gap = (w_t - w_words) / (k - 1)
+            gap = max(0.30 * fs, min(raw_gap, sp_w + 0.44 * fs))
         else:
             gap = 0.0
 
         if abs_ang > 1.5:
+            _flush_cur()
+            prev_h_line = None
             pivot_x = bl[0] - 0.15 * fs * down_u[0]
             pivot_y = bl[1] - 0.15 * fs * down_u[1]
 
-            rot_tw = pymupdf.TextWriter(page.rect)
+            rot_tw = pymupdf.TextWriter(page_rect)
             cur_x = pivot_x
             for idx, w in enumerate(words):
-                rot_tw.append((cur_x, pivot_y), w, font=font, fontsize=fs)
-                w_len = font.text_length(w, fontsize=fs)
+                w_len = _append_hybrid_word(rot_tw, cur_x, pivot_y, w, ascii_font, vn_font, fs)
                 if idx < k - 1:
-                    rot_tw.append((cur_x + w_len, pivot_y), " ", font=space_font, fontsize=fs)
+                    sp_x = cur_x + w_len + max(0.0, 0.5 * (gap - sp_w))
+                    rot_tw.append((sp_x, pivot_y), " ", font=ascii_font, fontsize=fs)
                 cur_x += w_len + gap
             pivot = pymupdf.Point(pivot_x, pivot_y)
             rot_tw.write_text(page, morph=(pivot, pymupdf.Matrix(angle_deg)), **write_kwargs)
         else:
+            lh = max(1.0, y1 - y0)
+            is_list = bool(_PDF_LIST_ITEM_RE.match(text_nfc))
+            is_head = bool(
+                median_h > 0
+                and lh >= 1.25 * median_h
+                and len(text_nfc) <= 140
+                and not text_nfc.endswith((",", ";"))
+            )
+            if prev_h_line is not None:
+                c_idx = int(line.get("column_index", 0))
+                c_min_left, c_width = col_bounds.get(c_idx, (x0, max(1.0, x1 - x0)))
+                if vn.should_break_paragraph(
+                    prev_h_line,
+                    line,
+                    c_min_left,
+                    c_width,
+                    median_h,
+                    prev_txt=str(prev_h_line.get("text_nfc", "")),
+                    cur_txt=text_nfc,
+                    is_heading=is_head,
+                    is_list_item=is_list,
+                ):
+                    _flush_cur()
+            if cur_tw is None:
+                cur_tw = pymupdf.TextWriter(page_rect)
+
             baseline_y = y1 - 0.15 * fs
             cur_x = x0
             for idx, w in enumerate(words):
-                horizontal_tw.append((cur_x, baseline_y), w, font=font, fontsize=fs)
-                w_len = font.text_length(w, fontsize=fs)
+                w_len = _append_hybrid_word(cur_tw, cur_x, baseline_y, w, ascii_font, vn_font, fs)
                 if idx < k - 1:
-                    horizontal_tw.append((cur_x + w_len, baseline_y), " ", font=space_font, fontsize=fs)
+                    sp_x = cur_x + w_len + max(0.0, 0.5 * (gap - sp_w))
+                    cur_tw.append((sp_x, baseline_y), " ", font=ascii_font, fontsize=fs)
                 cur_x += w_len + gap
-            has_horizontal = True
+
+            if is_head:
+                _flush_cur()
+                prev_h_line = None
+            else:
+                prev_h_line = line
 
         embedded_count += 1
 
-    if has_horizontal:
-        horizontal_tw.write_text(page, **write_kwargs)
-
+    _flush_cur()
     return embedded_count
 
 

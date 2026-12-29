@@ -11,6 +11,7 @@ import re
 import shutil
 import statistics
 import subprocess
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -525,6 +526,183 @@ def compute_effective_render_dpi(
     return int(max(_MIN_RENDER_DPI_FLOOR, min(base_dpi, dpi_cap_edge, native_cap)))
 
 
+def _page_median_and_activity_ratio(samples: bytes) -> tuple[float, float]:
+    """Compute exact page median luminance and contrast-activity ratio (|p - median| >= 25).
+
+    Unified dust-immune blank guard working identically on white, cream/gray, and solid dark pages.
+    """
+    total_px = len(samples)
+    if total_px <= 0:
+        return 255.0, 0.0
+    counts = Counter(samples)
+    half = total_px // 2
+    acc = 0
+    med = 255.0
+    for val in range(256):
+        c = counts.get(val, 0)
+        if c:
+            acc += c
+            if acc > half:
+                med = float(val)
+                break
+    active_px = sum(cnt for val, cnt in counts.items() if abs(val - med) >= 25.0)
+    return med, active_px / total_px
+
+
+def _perimeter_ring_local_bg(
+    samples: bytes,
+    img_w: int,
+    img_h: int,
+    px0: int,
+    py0: int,
+    px1: int,
+    py1: int,
+    fallback: float,
+    ring_px: int = 3,
+) -> float:
+    """Compute median luminance of the 3 px outer perimeter ring around [px0..px1, py0..py1]."""
+    rx0 = max(0, px0 - ring_px)
+    rx1 = min(img_w, px1 + ring_px)
+    ry0 = max(0, py0 - ring_px)
+    ry1 = min(img_h, py1 + ring_px)
+    ring = bytearray()
+    for py in range(ry0, py0):
+        off = py * img_w
+        ring.extend(samples[off + rx0 : off + rx1])
+    for py in range(py1, ry1):
+        off = py * img_w
+        ring.extend(samples[off + rx0 : off + rx1])
+    if rx0 < px0 or px1 < rx1:
+        for py in range(py0, py1):
+            off = py * img_w
+            if rx0 < px0:
+                ring.extend(samples[off + rx0 : off + px0])
+            if px1 < rx1:
+                ring.extend(samples[off + px1 : off + rx1])
+    if not ring:
+        return fallback
+    s_ring = sorted(ring)
+    return float(s_ring[len(s_ring) // 2])
+
+
+def _estimate_scanned_page_visual_lines(page: pymupdf.Page) -> int:
+    """Estimate visual text-line segments on a pure scanned page at 72 DPI grayscale.
+
+    Projects body region [0.06..0.94] horizontally to locate text bands (ignoring giant
+    illustration plates > 12% page height) and splits each band across >= 12 pt horizontal
+    background gaps so 1-col, 2-col, and multi-column layouts match RapidOCR crop counts.
+    """
+    try:
+        pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+        samples = pix.samples
+        img_w = pix.width
+        img_h = pix.height
+        if img_w <= 0 or img_h <= 0 or not samples:
+            return 0
+
+        page_median, activity_ratio = _page_median_and_activity_ratio(samples)
+        if activity_ratio < 0.002:
+            return 0
+
+        rect = pymupdf.Rect(page.rect)
+        pw = max(1.0, float(rect.width))
+        sx = img_w / pw
+
+        x_start = max(0, int(0.06 * img_w))
+        x_end = min(img_w, int(0.94 * img_w))
+        y_start = max(0, int(0.06 * img_h))
+        y_end = min(img_h, int(0.94 * img_h))
+        body_w = x_end - x_start
+        if body_w < 16 or (y_end - y_start) < 16:
+            return 0
+
+        is_light = page_median >= 180.0
+        light_fg_cut = min(235, int(page_median) - 25)
+        dark_lo = max(0, int(page_median) - 35)
+        dark_hi = min(255, int(page_median) + 35)
+        min_row_ink = max(3, int(0.006 * body_w))
+        max_band_h = max(40, int(0.12 * img_h))
+        gap_px = max(10, int(round(12.0 * sx)))
+        min_seg_px = max(8, int(round(8.0 * sx)))
+
+        active_bands: list[tuple[int, int]] = []
+        in_band = False
+        band_y0 = y_start
+
+        for y in range(y_start, y_end):
+            off = y * img_w
+            row = samples[off + x_start : off + x_end]
+            row_active = False
+            if is_light:
+                if min(row) < light_fg_cut:
+                    ink_cnt = sum(1 for p in row if p < light_fg_cut)
+                    row_active = ink_cnt >= min_row_ink
+            else:
+                if min(row) < dark_lo or max(row) > dark_hi:
+                    ink_cnt = sum(1 for p in row if p < dark_lo or p > dark_hi)
+                    row_active = ink_cnt >= min_row_ink
+
+            if row_active:
+                if not in_band:
+                    in_band = True
+                    band_y0 = y
+            elif in_band:
+                in_band = False
+                bh = y - band_y0
+                if 3 <= bh <= max_band_h:
+                    active_bands.append((band_y0, y))
+
+        if in_band:
+            bh = y_end - band_y0
+            if 3 <= bh <= max_band_h:
+                active_bands.append((band_y0, y_end))
+
+        total_segments = 0
+        for by0, by1 in active_bands:
+            col_has_ink = bytearray(body_w)
+            for y in range(by0, by1):
+                off = y * img_w
+                row = samples[off + x_start : off + x_end]
+                if is_light:
+                    if min(row) >= light_fg_cut:
+                        continue
+                    for idx_x, p in enumerate(row):
+                        if p < light_fg_cut:
+                            col_has_ink[idx_x] = 1
+                else:
+                    if min(row) >= dark_lo and max(row) <= dark_hi:
+                        continue
+                    for idx_x, p in enumerate(row):
+                        if p < dark_lo or p > dark_hi:
+                            col_has_ink[idx_x] = 1
+
+            # Split horizontal band into segments separated by >= gap_px background runs
+            in_seg = False
+            seg_start = 0
+            last_ink_x = 0
+            gap_run = 0
+            for idx_x, has_ink in enumerate(col_has_ink):
+                if has_ink:
+                    if not in_seg:
+                        in_seg = True
+                        seg_start = idx_x
+                    last_ink_x = idx_x
+                    gap_run = 0
+                elif in_seg:
+                    gap_run += 1
+                    if gap_run >= gap_px:
+                        if (last_ink_x - seg_start + 1) >= min_seg_px:
+                            total_segments += 1
+                        in_seg = False
+                        gap_run = 0
+            if in_seg and (last_ink_x - seg_start + 1) >= min_seg_px:
+                total_segments += 1
+
+        return total_segments
+    except Exception:
+        return 0
+
+
 def estimate_runtime(
     uncached_ocr_pages: int,
     profile: str,
@@ -532,15 +710,44 @@ def estimate_runtime(
     *,
     area_multiplier: float = 1.0,
     line_density_multiplier: float = 1.0,
+    estimated_lines_per_page: float | None = None,
+    chunk_size: int = 80,
 ) -> dict[str, Any]:
-    """Estimate OCR duration scaled by adaptive rendered pixel area and dense-line multiplier."""
-    if readiness.get("cuda_available"):
-        device = "cuda"
+    """Estimate OCR duration via calibrated 3-term model (area + line count + chunk init)
+    when estimated_lines_per_page is provided, with v1.2.0 legacy multiplier fallback otherwise.
+    """
+    is_cuda = bool(readiness.get("cuda_available"))
+    device = "cuda" if is_cuda else "cpu"
+    safe_area = float(area_multiplier) if math.isfinite(float(area_multiplier)) else 1.0
+
+    if estimated_lines_per_page is not None:
+        raw_lines = float(estimated_lines_per_page)
+        est_lines = max(0.0, raw_lines) if math.isfinite(raw_lines) else 25.0
+        clamped_area = max(0.25, min(15.0, safe_area))
+        eff_chunk = max(1, int(chunk_size))
+        if is_cuda:
+            if profile == "accurate":
+                raw_sec = 1.35 * clamped_area + 0.068 * est_lines + (13.5 / eff_chunk)
+            else:
+                raw_sec = 0.65 * clamped_area + 0.0175 * est_lines + (10.0 / eff_chunk)
+        else:
+            if profile == "accurate":
+                raw_sec = 2.20 * clamped_area + 0.240 * est_lines + (10.0 / eff_chunk)
+            else:
+                raw_sec = 1.40 * clamped_area + 0.075 * est_lines + (8.0 / eff_chunk)
+        sec_per_page = round(max(0.35, min(30.0, raw_sec)), 3)
+        total = round(max(0, int(uncached_ocr_pages)) * sec_per_page, 2)
+        return {
+            "device": device,
+            "seconds_per_ocr_page": sec_per_page,
+            "estimated_total_seconds": total,
+        }
+
+    # Legacy fallback when direct callers supply line_density_multiplier without estimated_lines_per_page
+    if is_cuda:
         base_sec = 0.65 if profile == "balanced" else 1.35
     else:
-        device = "cpu"
         base_sec = 3.2 if profile == "balanced" else 6.5
-    safe_area = float(area_multiplier) if math.isfinite(float(area_multiplier)) else 1.0
     safe_ld = float(line_density_multiplier) if math.isfinite(float(line_density_multiplier)) else 1.0
     clamped_ld = max(1.0, min(2.5, safe_ld))
     clamped_mult = max(0.5, min(15.0, safe_area * clamped_ld))
@@ -567,7 +774,7 @@ def _signal_b_page_alignment_check(
     page: pymupdf.Page,
     decoded_lines: list[dict[str, Any]],
 ) -> tuple[bool, bool, bool]:
-    """Render page at 96 DPI grayscale and evaluate Signal B alignment checks.
+    """Render page at 96 DPI grayscale and evaluate Signal B contrast-adaptive alignment checks.
 
     Returns (b1_low_ink_hit, b2_has_qualifying_lines, b2_overhang_misaligned).
     """
@@ -580,8 +787,8 @@ def _signal_b_page_alignment_check(
         if total_px <= 0 or img_w <= 0 or img_h <= 0:
             return False, False, False
 
-        dark_px = sum(1 for b in samples if b < 242)
-        if (dark_px / total_px) < 0.002:
+        page_median, activity_ratio = _page_median_and_activity_ratio(samples)
+        if activity_ratio < 0.002:
             return False, False, False
 
         rect = pymupdf.Rect(page.rect)
@@ -592,7 +799,7 @@ def _signal_b_page_alignment_check(
         sx = img_w / pw
         sy = img_h / ph
 
-        # Check B1: per-page word core ink-hit rate (< 0.65 on >= 20 eligible words)
+        # Check B1: per-page word core contrast-adaptive ink-hit rate (< 0.65 on >= 20 eligible words)
         try:
             words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
         except Exception:
@@ -609,6 +816,15 @@ def _signal_b_page_alignment_check(
                 continue
             if wx1 <= wx0 or wy1 <= wy0:
                 continue
+
+            wpx0 = max(0, min(img_w - 1, int(math.floor((wx0 - rect.x0) * sx))))
+            wpx1 = max(wpx0 + 1, min(img_w, int(math.ceil((wx1 - rect.x0) * sx))))
+            wpy0 = max(0, min(img_h - 1, int(math.floor((wy0 - rect.y0) * sy))))
+            wpy1 = max(wpy0 + 1, min(img_h, int(math.ceil((wy1 - rect.y0) * sy))))
+            local_bg = _perimeter_ring_local_bg(
+                samples, img_w, img_h, wpx0, wpy0, wpx1, wpy1, page_median
+            )
+
             dx = (wx1 - wx0) * 0.15
             dy = (wy1 - wy0) * 0.15
             cx0 = (wx0 + dx - rect.x0) * sx
@@ -620,20 +836,32 @@ def _signal_b_page_alignment_check(
             py0 = max(0, min(img_h - 1, int(math.floor(cy0))))
             py1 = max(py0 + 1, min(img_h, int(math.ceil(cy1))))
             eligible += 1
-            hit = False
+            core_min = 255
+            core_max = 0
             for py in range(py0, py1):
                 off = py * img_w
                 row_slice = samples[off + px0 : off + px1]
-                if row_slice and min(row_slice) < 242:
-                    hit = True
-                    break
+                if row_slice:
+                    rmin = min(row_slice)
+                    rmax = max(row_slice)
+                    if rmin < core_min:
+                        core_min = rmin
+                    if rmax > core_max:
+                        core_max = rmax
+            if local_bg >= 180.0:
+                hit = (core_min < 242) and ((local_bg - core_min) >= 20.0)
+            else:
+                hit = (
+                    max(abs(core_min - local_bg), abs(core_max - local_bg)) >= 40.0
+                    or (page_median >= 180.0 and local_bg < 25.0 and core_min < 25.0)
+                )
             if hit:
                 hits += 1
 
         if eligible >= 20 and (hits / eligible) < 0.65:
             return True, False, False
 
-        # Check B2: internal [lx0, lx1] horizontal line white-space overhang
+        # Check B2: internal [lx0, lx1] horizontal line contrast-adaptive overhang
         overhangs: list[float] = []
         for ln in decoded_lines:
             bbox = ln.get("bbox_pt")
@@ -655,23 +883,45 @@ def _signal_b_page_alignment_check(
             py0 = max(0, min(img_h - 1, int(math.floor((ly0 - rect.y0) * sy))))
             py1 = max(py0 + 1, min(img_h, int(math.ceil((ly1 - rect.y0) * sy))))
 
+            line_bg = _perimeter_ring_local_bg(
+                samples, img_w, img_h, px0, py0, px1, py1, page_median
+            )
+            line_is_light = line_bg >= 180.0
+            fg_cut_light = min(241, int(line_bg) - 20)
+
             first_px = img_w
             last_px = -1
             for py in range(py0, py1):
                 off = py * img_w
                 row = samples[off + px0 : off + px1]
-                if not row or min(row) >= 242:
+                if not row:
                     continue
-                lim_l = min(len(row), first_px - px0)
-                for rx in range(lim_l):
-                    if row[rx] < 242:
-                        first_px = px0 + rx
-                        break
-                start_r = max(0, last_px - px0 + 1)
-                for rx in range(len(row) - 1, start_r - 1, -1):
-                    if row[rx] < 242:
-                        last_px = px0 + rx
-                        break
+                if line_is_light:
+                    if min(row) > fg_cut_light:
+                        continue
+                    lim_l = min(len(row), first_px - px0)
+                    for rx in range(lim_l):
+                        if row[rx] <= fg_cut_light:
+                            first_px = px0 + rx
+                            break
+                    start_r = max(0, last_px - px0 + 1)
+                    for rx in range(len(row) - 1, start_r - 1, -1):
+                        if row[rx] <= fg_cut_light:
+                            last_px = px0 + rx
+                            break
+                else:
+                    if abs(min(row) - line_bg) < 40.0 and abs(max(row) - line_bg) < 40.0:
+                        continue
+                    lim_l = min(len(row), first_px - px0)
+                    for rx in range(lim_l):
+                        if abs(row[rx] - line_bg) >= 40.0:
+                            first_px = px0 + rx
+                            break
+                    start_r = max(0, last_px - px0 + 1)
+                    for rx in range(len(row) - 1, start_r - 1, -1):
+                        if abs(row[rx] - line_bg) >= 40.0:
+                            last_px = px0 + rx
+                            break
 
             if last_px < 0:
                 overhang_pt = lw
@@ -699,6 +949,7 @@ def probe_pdf(
     password_env: str | None = None,
     in_place: bool = False,
     force_ocr: bool = False,
+    chunk_size: int = 80,
 ) -> dict[str, Any]:
     """Run full read-only pre-flight inspection returning a canonical ProbeReport."""
     if profile not in ("balanced", "accurate"):
@@ -812,6 +1063,7 @@ def probe_pdf(
         uncached_non_ocr_pages = 0
         ocr_render_areas_px: list[float] = []
         ocr_prior_line_counts: list[int] = []
+        pure_scan_uncached_pnums: list[int] = []
 
         for item in raw_pages:
             pnum = item["pnum"]
@@ -853,6 +1105,8 @@ def probe_pdf(
                 ocr_render_areas_px.append((w_pt * eff_dpi / 72.0) * (h_pt * eff_dpi / 72.0))
                 if decoded_lines:
                     ocr_prior_line_counts.append(len(decoded_lines))
+                elif mode == "scanned_image":
+                    pure_scan_uncached_pnums.append(pnum)
             else:
                 uncached_non_ocr_pages += 1
 
@@ -909,17 +1163,30 @@ def probe_pdf(
             if ocr_render_areas_px and a4_baseline_area_px > 0.0
             else 1.0
         )
-        if ocr_prior_line_counts:
-            avg_prior_lines = sum(ocr_prior_line_counts) / len(ocr_prior_line_counts)
-            line_density_multiplier = min(2.5, max(1.0, avg_prior_lines / 45.0))
+
+        visual_line_counts: list[int] = []
+        if pure_scan_uncached_pnums:
+            sampled_scan_pnums = _select_stratified_indices(pure_scan_uncached_pnums, max_samples=8)
+            for spnum in sampled_scan_pnums:
+                vis_lines = _estimate_scanned_page_visual_lines(doc[spnum - 1])
+                if vis_lines > 0:
+                    visual_line_counts.append(vis_lines)
+
+        combined_line_counts = ocr_prior_line_counts + visual_line_counts
+        if combined_line_counts:
+            estimated_lines_per_page: float | None = sum(combined_line_counts) / len(combined_line_counts)
+        elif pure_scan_uncached_pnums:
+            estimated_lines_per_page = 25.0
         else:
-            line_density_multiplier = 1.0
+            estimated_lines_per_page = None
+
         estimates = estimate_runtime(
             uncached_ocr_pages,
             profile,
             runtime_readiness,
             area_multiplier=area_multiplier,
-            line_density_multiplier=line_density_multiplier,
+            estimated_lines_per_page=estimated_lines_per_page,
+            chunk_size=chunk_size,
         )
 
         return {

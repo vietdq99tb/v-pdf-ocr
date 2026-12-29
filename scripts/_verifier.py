@@ -80,9 +80,11 @@ def _page_words_core_ink_stats(
     page: pymupdf.Page,
     words: list[tuple[Any, ...]],
 ) -> tuple[int, int]:
-    """Render page at 96 DPI grayscale and count words whose 15%-inset core box hits dark ink (< 242).
+    """Render page at 96 DPI grayscale and count words hitting foreground contrast/ink in their 15%-inset core.
 
-    Returns (hits, eligible). Returns (0, 0) for blank or near-blank pages (< 0.002 dark pixel ratio).
+    Uses unified dust-immune blank activity guard (< 0.002 pixels with |p - median| >= 25) and
+    3 px outer perimeter-ring local background luminance (local_bg >= 180 light-paper dark-ink check
+    vs local_bg < 180 dark/colored cover |p - local_bg| >= 40 contrast check).
     """
     if not words:
         return 0, 0
@@ -92,9 +94,9 @@ def _page_words_core_ink_stats(
         total_px = len(samples)
         if total_px <= 0 or pix.width <= 0 or pix.height <= 0:
             return 0, 0
-        # Fast ink presence check (blank/near-blank threshold = 0.002)
-        dark_px = sum(1 for b in samples if b < 242)
-        if (dark_px / total_px) < 0.002:
+
+        page_median, activity_ratio = audit._page_median_and_activity_ratio(samples)
+        if activity_ratio < 0.002:
             return 0, 0
 
         rect = pymupdf.Rect(page.rect)
@@ -118,6 +120,15 @@ def _page_words_core_ink_stats(
                 continue
             if wx1 <= wx0 or wy1 <= wy0:
                 continue
+
+            wpx0 = max(0, min(img_w - 1, int(math.floor((wx0 - rect.x0) * sx))))
+            wpx1 = max(wpx0 + 1, min(img_w, int(math.ceil((wx1 - rect.x0) * sx))))
+            wpy0 = max(0, min(img_h - 1, int(math.floor((wy0 - rect.y0) * sy))))
+            wpy1 = max(wpy0 + 1, min(img_h, int(math.ceil((wy1 - rect.y0) * sy))))
+            local_bg = audit._perimeter_ring_local_bg(
+                samples, img_w, img_h, wpx0, wpy0, wpx1, wpy1, page_median
+            )
+
             dx = (wx1 - wx0) * 0.15
             dy = (wy1 - wy0) * 0.15
             cx0 = (wx0 + dx - rect.x0) * sx
@@ -129,13 +140,25 @@ def _page_words_core_ink_stats(
             py0 = max(0, min(img_h - 1, int(math.floor(cy0))))
             py1 = max(py0 + 1, min(img_h, int(math.ceil(cy1))))
             eligible += 1
-            hit = False
+            core_min = 255
+            core_max = 0
             for py in range(py0, py1):
                 off = py * img_w
                 row_slice = samples[off + px0 : off + px1]
-                if row_slice and min(row_slice) < 242:
-                    hit = True
-                    break
+                if row_slice:
+                    rmin = min(row_slice)
+                    rmax = max(row_slice)
+                    if rmin < core_min:
+                        core_min = rmin
+                    if rmax > core_max:
+                        core_max = rmax
+            if local_bg >= 180.0:
+                hit = (core_min < 242) and ((local_bg - core_min) >= 20.0)
+            else:
+                hit = (
+                    max(abs(core_min - local_bg), abs(core_max - local_bg)) >= 40.0
+                    or (page_median >= 180.0 and local_bg < 25.0 and core_min < 25.0)
+                )
             if hit:
                 hits += 1
         return hits, eligible

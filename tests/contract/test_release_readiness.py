@@ -82,8 +82,8 @@ def test_license_and_pyproject_metadata_contract() -> None:
     pyproject_data = tomllib.loads(pyproject_raw.decode("utf-8"))
     project = pyproject_data["project"]
     assert project["name"] == "v-pdf-ocr"
-    assert project["version"] == "1.2.0"
-    assert cs.TOOL_VERSION == "1.2.0"
+    assert project["version"] == "1.3.0"
+    assert cs.TOOL_VERSION == "1.3.0"
     assert cs.TOOL_VERSION == project["version"]
     assert project["readme"] == "README.md"
     assert project["requires-python"] == ">=3.11"
@@ -191,6 +191,9 @@ def test_bilingual_readme_parity_and_contract_4() -> None:
         "tool_version",
         "prior_ocr_misaligned_layer",
         "min_page_ink_hit_rate",
+        # v1.3.0 reading order, chunk size & version parity tokens
+        "--chunk-size",
+        "1.3.0",
         # Repo layout & test command
         "agents/openai.yaml",
         "pytest",
@@ -207,15 +210,15 @@ def test_bilingual_readme_parity_and_contract_4() -> None:
                 f"{label} missing exit code `{code}` row in exit code table"
             )
 
-    # Verify runtime operational docs also document v1.2.0 tokens
+    # Verify runtime operational docs also document v1.3.0 tokens
     skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
     cli_ref_text = (REPO_ROOT / "references" / "cli-and-exit-codes.md").read_text(encoding="utf-8")
     edge_ref_text = (REPO_ROOT / "references" / "pdf-ocr-edge-cases.md").read_text(encoding="utf-8")
-    for tok in ("--version", "tool_version", "prior_ocr_misaligned_layer", "min_page_ink_hit_rate"):
-        assert tok in skill_text, f"SKILL.md missing v1.2.0 token: {tok!r}"
-        assert tok in cli_ref_text, f"references/cli-and-exit-codes.md missing v1.2.0 token: {tok!r}"
-    for tok in ("prior_ocr_misaligned_layer", "min_page_ink_hit_rate"):
-        assert tok in edge_ref_text, f"references/pdf-ocr-edge-cases.md missing v1.2.0 token: {tok!r}"
+    for tok in ("--version", "tool_version", "prior_ocr_misaligned_layer", "min_page_ink_hit_rate", "--chunk-size 80"):
+        assert tok in skill_text, f"SKILL.md missing v1.3.0 token: {tok!r}"
+        assert tok in cli_ref_text, f"references/cli-and-exit-codes.md missing v1.3.0 token: {tok!r}"
+    for tok in ("prior_ocr_misaligned_layer", "min_page_ink_hit_rate", "local_bg", "clean_ocr_line_text_vn"):
+        assert tok in edge_ref_text, f"references/pdf-ocr-edge-cases.md missing v1.3.0 token: {tok!r}"
 
 
 def _build_deterministic_skill_archive(repo_root: Path, dist_dir: Path) -> tuple[Path, Path]:
@@ -284,7 +287,7 @@ def test_public_repo_hygiene_gitignore_gitattributes_encoding_and_zero_fitz() ->
     ):
         assert required_rule in ga_text, f".gitattributes missing required rule: {required_rule}"
 
-    # Verify scripts/ contains the exact 9 canonical runtime files (no non-runtime pollution)
+    # Verify scripts/ contains the exact 9 canonical runtime files and references/ contains exact 3 files
     actual_scripts = sorted(
         f"scripts/{p.name}"
         for p in (REPO_ROOT / "scripts").iterdir()
@@ -293,6 +296,45 @@ def test_public_repo_hygiene_gitignore_gitattributes_encoding_and_zero_fitz() ->
     expected_scripts = sorted(p for p in CANONICAL_RUNTIME_FILES if p.startswith("scripts/"))
     assert len(expected_scripts) == 9
     assert actual_scripts == expected_scripts, f"Unexpected scripts/ layout: {actual_scripts}"
+
+    actual_refs = sorted(
+        f"references/{p.name}"
+        for p in (REPO_ROOT / "references").iterdir()
+        if p.is_file()
+    )
+    expected_refs = sorted(p for p in CANONICAL_RUNTIME_FILES if p.startswith("references/"))
+    assert len(expected_refs) == 3
+    assert actual_refs == expected_refs, f"Unexpected references/ layout: {actual_refs}"
+
+    # Verify PEP 723 lines 1-24 of scripts/ocr_engine_worker.py remain strictly frozen
+    expected_pep723_header = [
+        "# /// script",
+        '# requires-python = ">=3.11,<3.13"',
+        "# dependencies = [",
+        '#   "pymupdf>=1.24",',
+        '#   "rapidocr-onnxruntime>=1.3",',
+        '#   "vietocr>=0.3.11",',
+        '#   "torch>=2.2",',
+        '#   "torchvision>=0.17",',
+        '#   "setuptools<81",',
+        '#   "pillow>=10.0",',
+        '#   "numpy>=1.26",',
+        "# ]",
+        "#",
+        "# [tool.uv.sources]",
+        "# torch = [",
+        '#   { index = "pytorch-cu126", marker = "sys_platform == \'win32\'" },',
+        "# ]",
+        "# torchvision = [",
+        '#   { index = "pytorch-cu126", marker = "sys_platform == \'win32\'" },',
+        "# ]",
+        "#",
+        "# [[tool.uv.index]]",
+        '# name = "pytorch-cu126"',
+        '# url = "https://download.pytorch.org/whl/cu126"',
+    ]
+    worker_lines = (REPO_ROOT / "scripts" / "ocr_engine_worker.py").read_text(encoding="utf-8").splitlines()
+    assert worker_lines[:24] == expected_pep723_header, "Frozen PEP 723 header (lines 1-24) was modified!"
 
     # Verify UTF-8 no-BOM, LF-only, and zero deprecated fitz imports across all public tracked text files
     excluded_top_dirs = {
@@ -370,7 +412,7 @@ def test_deterministic_14_file_skill_archive_build_unpack_and_cli_help(tmp_path:
         check=False,
     )
     assert res_ver.returncode == 0, res_ver.stderr
-    assert '"tool_version": "1.2.0"' in res_ver.stdout
+    assert '"tool_version": "1.3.0"' in res_ver.stdout
 
 
 def test_ci_workflow_contract() -> None:
@@ -431,11 +473,11 @@ def test_release_tag_version_parity_and_sha256_verification(tmp_path: Path) -> N
     """US3 / FR-009 / SC-005: Positive/negative tag parity against pyproject.toml & .sha256 integrity verification."""
     pyproject_path = REPO_ROOT / "pyproject.toml"
 
-    # Positive: v1.2.0 matches pyproject.toml version 1.2.0
-    assert _validate_release_tag_parity("v1.2.0", pyproject_path) == "1.2.0"
+    # Positive: v1.3.0 matches pyproject.toml version 1.3.0
+    assert _validate_release_tag_parity("v1.3.0", pyproject_path) == "1.3.0"
 
     # Negative: mismatched tag versions or invalid tag formats MUST fail fast
-    for bad_tag in ("v1.0.0", "v1.1.0", "v1.2.1", "v2.0.0", "1.2.0", "v1.2.0-rc1"):
+    for bad_tag in ("v1.0.0", "v1.1.0", "v1.2.0", "v1.3.1", "v2.0.0", "1.3.0", "v1.3.0-rc1"):
         try:
             _validate_release_tag_parity(bad_tag, pyproject_path)
             raise AssertionError(f"Expected tag parity failure for {bad_tag!r}")

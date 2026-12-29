@@ -173,6 +173,64 @@ _DIGIT_RUN_RE = re.compile(r"\d+")
 _CHROME_PUNCT_RE = re.compile(r"[^\w\s#]+", re.UNICODE)
 _MULTI_WS_RE = re.compile(r"\s+")
 
+# Shared paragraph & post-OCR cleanup patterns (v1.3.0)
+_TERMINAL_PUNCT_RE = re.compile(r'[.!?…:"”»]\s*$')
+_UPPER_COLON_LABEL_RE = re.compile(r"^[^\W\d_][^\n:]{0,40}:", re.UNICODE)
+_UPPER_WORD_LEAD_RE = re.compile(r"^[^\W\d_][\w'-]*\s+\S", re.UNICODE)
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:\)\]])")
+_SPACE_AFTER_OPEN_RE = re.compile(r"([\(\[])\s+")
+_PUNCT_MISSING_SPACE_RE = re.compile(r"([,;:])([^\W\d_])", re.UNICODE)
+_SENTENCE_LOWER_RE = re.compile(r"(?<!\.)\.\s+([^\W\d_])", re.UNICODE)
+_NHUY_WORD_RE = re.compile(r"\bnhuy\b", re.IGNORECASE | re.UNICODE)
+_CAPTION_ANH_SO_RE = re.compile(r"\(\s*[áảàãạaÁẢÀÃẠA]nh\s+s[ốôoỐÔO]\s+(\d+)\s*\)")
+_VN_ABBREVS: frozenset[str] = frozenset(
+    {
+        "tr.",
+        "tp.",
+        "ts.",
+        "ths.",
+        "gs.",
+        "pgs.",
+        "bs.",
+        "ds.",
+        "ks.",
+        "vd.",
+        "v.v.",
+        "đv.",
+        "st.",
+        "sp.",
+        "spp.",
+        "nov.",
+        "comb.",
+        "syn.",
+        "var.",
+        "subsp.",
+        "cf.",
+        "f.",
+        "fig.",
+        "no.",
+        "vol.",
+        "et.",
+        "al.",
+        "e.g.",
+        "i.e.",
+        "s.l.",
+        "s.str.",
+        "p.p.",
+    }
+)
+_CMAP_LEAK_TABLE = str.maketrans(
+    {
+        "\ufd3e": "(",
+        "\ufd3f": ")",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u00ad": "-",
+        "\u037e": ";",
+        "\u00a0": " ",
+    }
+)
+
 
 def _strip_subset_prefix(font_name: str) -> str:
     return _FONT_SUBSET_PREFIX_RE.sub("", (font_name or "").strip())
@@ -621,3 +679,218 @@ def classify_page_text_health(page: pymupdf.Page) -> tuple[str, str | None, dict
     """
     mode, legacy_enc, metrics, _lines = classify_page_text_health_with_lines(page)
     return mode, legacy_enc, metrics
+
+
+def _line_mid_y(line: dict[str, Any]) -> float:
+    b = line["bbox_pt"]
+    return (float(b[1]) + float(b[3])) * 0.5
+
+
+def _line_mid_x(line: dict[str, Any]) -> float:
+    b = line["bbox_pt"]
+    return (float(b[0]) + float(b[2])) * 0.5
+
+
+def _is_in_chrome_band(line: dict[str, Any], height_pt: float) -> bool:
+    if height_pt <= 0:
+        return False
+    my = _line_mid_y(line)
+    return (my <= 0.12 * height_pt) or (my >= 0.88 * height_pt)
+
+
+def assign_columns_and_order(
+    lines: list[dict[str, Any]],
+    width_pt: float,
+    height_pt: float,
+) -> list[dict[str, Any]]:
+    """Detect 2-up / two-column vertical gutter via X-projection valley and order 0 -> 1 -> 2.
+
+    Scans candidate gutter splits across [0.38 * width_pt, 0.62 * width_pt] over body lines
+    outside the top/bottom 12% chrome band, falling back to all lines when len(body) < 4
+    and len(working) >= 4.
+    """
+    if not lines:
+        return []
+
+    working = [dict(ln) for ln in lines]
+    body = [ln for ln in working if not _is_in_chrome_band(ln, height_pt)]
+    if len(body) < 4 and len(working) >= 4:
+        body = working
+    if len(body) < 4 or width_pt <= 0:
+        for ln in working:
+            ln["column_index"] = 0
+        working.sort(key=lambda ln: (float(ln["bbox_pt"][1]), float(ln["bbox_pt"][0])))
+        return working
+
+    best_split: float | None = None
+    best_cross = len(body) + 1
+    best_balance = 1.0
+    steps = 25
+    x_lo = 0.38 * width_pt
+    x_hi = 0.62 * width_pt
+    for step in range(steps):
+        cand_x = x_lo + (x_hi - x_lo) * (step / max(1, steps - 1))
+        crossing = 0
+        left_cnt = 0
+        right_cnt = 0
+        for ln in body:
+            bx0, _, bx1, _ = ln["bbox_pt"]
+            if bx0 < cand_x - 2.0 and bx1 > cand_x + 2.0:
+                crossing += 1
+            elif bx1 <= cand_x + 4.0:
+                left_cnt += 1
+            else:
+                right_cnt += 1
+        cross_ratio = crossing / len(body)
+        left_ratio = left_cnt / len(body)
+        right_ratio = right_cnt / len(body)
+        if cross_ratio < 0.03 and left_ratio >= 0.25 and right_ratio >= 0.25:
+            balance = abs(cand_x / width_pt - 0.5)
+            if crossing < best_cross or (crossing == best_cross and balance < best_balance):
+                best_cross = crossing
+                best_balance = balance
+                best_split = cand_x
+
+    if best_split is None:
+        for ln in working:
+            ln["column_index"] = 0
+        working.sort(key=lambda ln: (float(ln["bbox_pt"][1]), float(ln["bbox_pt"][0])))
+        return working
+
+    for ln in working:
+        bx0, _, bx1, _ = ln["bbox_pt"]
+        if bx0 < best_split - 2.0 and bx1 > best_split + 2.0:
+            ln["column_index"] = 0
+        elif _line_mid_x(ln) < best_split:
+            ln["column_index"] = 1
+        else:
+            ln["column_index"] = 2
+
+    working.sort(key=lambda ln: (int(ln["column_index"]), float(ln["bbox_pt"][1]), float(ln["bbox_pt"][0])))
+    return working
+
+
+def _starts_with_upper_lead_in(text: str) -> bool:
+    s = text.lstrip('"\u201c\u00ab').strip()
+    if not s or not s[0].isupper():
+        return False
+    if _UPPER_COLON_LABEL_RE.match(s):
+        return True
+    if _UPPER_WORD_LEAD_RE.match(s):
+        return True
+    return False
+
+
+def should_break_paragraph(
+    prev_line: dict[str, Any] | None,
+    cur_line: dict[str, Any],
+    col_min_left: float,
+    col_width: float,
+    median_h: float,
+    *,
+    prev_txt: str = "",
+    cur_txt: str = "",
+    is_heading: bool = False,
+    is_list_item: bool = False,
+) -> bool:
+    """Return True if a new paragraph block should start at cur_line.
+
+    Breaks on column switch, heading, list item, vertical gap > max(12.0, 1.55 * median_h),
+    short terminal line (prev_fill < 0.88), or first-line horizontal indentation
+    (cur_x0 - col_min_left >= max(6.0, 0.85 * median_h) paired with terminal punctuation on
+    prev_line or an uppercase lead-in / colon label like 'Sinh thái:').
+    """
+    if prev_line is None or is_heading or is_list_item:
+        return True
+    if int(prev_line.get("column_index", 0)) != int(cur_line.get("column_index", 0)):
+        return True
+
+    prev_b = prev_line["bbox_pt"]
+    cur_b = cur_line["bbox_pt"]
+    med_h = max(1.0, float(median_h))
+    gap_y = float(cur_b[1]) - float(prev_b[3])
+    if gap_y > max(12.0, 1.55 * med_h):
+        return True
+
+    p_txt = (prev_txt if prev_txt else str(prev_line.get("text_nfc", ""))).strip()
+    c_txt = (cur_txt if cur_txt else str(cur_line.get("text_nfc", ""))).strip()
+    has_terminal = bool(_TERMINAL_PUNCT_RE.search(p_txt))
+
+    safe_col_w = max(1.0, float(col_width))
+    prev_fill = (float(prev_b[2]) - float(col_min_left)) / safe_col_w
+    if has_terminal and prev_fill < 0.88:
+        return True
+
+    indent = float(cur_b[0]) - float(col_min_left)
+    if indent >= max(6.0, 0.85 * med_h) and (has_terminal or _starts_with_upper_lead_in(c_txt)):
+        return True
+
+    return False
+
+
+def _replace_nhuy_case_preserving(match: re.Match[str]) -> str:
+    word = match.group(0)
+    if word.isupper():
+        return "NHỤY"
+    if word[0].isupper():
+        return "Nhụy"
+    return "nhụy"
+
+
+def clean_ocr_line_text_vn(text: str) -> str:
+    """Conservative, 100% offline deterministic Vietnamese post-OCR line normalizer (Unicode NFC).
+
+    1. Recovers CMap leak characters (\\ufd3e/(, \\ufd3f/), \\u2010/\\u2011/\\xad/-, \\u037e/;, \\u00a0/' ').
+    2. Normalizes spaces and punctuation spacing without breaking decimals (4,5), ratios (1:2),
+       or measurement ranges (5-7mm).
+    3. Capitalizes unambiguous sentence-initial lowercase letters after '. ' while skipping
+       abbreviations (tr., tp., ts., ths., gs., pgs., bs., ds., ks., vd., v.v., đv., st., sp.,
+       var., subsp., cf., f., single-letter initials, and numeric tokens).
+    4. Applies strict whole-word case-preserving whitelist repairs ('nhuy' -> 'nhụy' and
+       '(ánh số <N>)' -> '(Ảnh số <N>)') without mutating Latin, ethnic, or traditional terms.
+    """
+    if not text:
+        return ""
+
+    s = normalize_nfc(text.translate(_CMAP_LEAK_TABLE))
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    if not s:
+        return ""
+
+    # Normalize punctuation spacing cleanly while preserving decimals (4,5), ratios (1:2), ranges (5-7mm)
+    s = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", s)
+    s = _SPACE_AFTER_OPEN_RE.sub(r"\1", s)
+    s = _PUNCT_MISSING_SPACE_RE.sub(r"\1 \2", s)
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+
+    # Capitalize unambiguous lowercase letter after sentence-ending '. '
+    if ". " in s:
+        out_parts: list[str] = []
+        last_idx = 0
+        for m in _SENTENCE_LOWER_RE.finditer(s):
+            ch = m.group(1)
+            if not ch.islower():
+                continue
+            pre = s[: m.start()]
+            tok = pre.rsplit(None, 1)[-1] if pre.strip() else ""
+            tok_clean = tok.lstrip('([{"\u201c\u00ab')
+            skip = (
+                not tok_clean
+                or (tok_clean.lower() + ".") in _VN_ABBREVS
+                or (len(tok_clean) == 1 and tok_clean.isalpha())
+                or ("." in tok_clean)
+                or tok_clean.isdigit()
+            )
+            if not skip:
+                out_parts.append(s[last_idx : m.start()])
+                out_parts.append(". " + ch.upper())
+                last_idx = m.end()
+        if last_idx > 0:
+            out_parts.append(s[last_idx:])
+            s = "".join(out_parts)
+
+    # Strict case-preserving whole-word impossible-syllable & figure-caption repairs
+    s = _NHUY_WORD_RE.sub(_replace_nhuy_case_preserving, s)
+    s = _CAPTION_ANH_SO_RE.sub(r"(Ảnh số \1)", s)
+
+    return unicodedata.normalize("NFC", s)

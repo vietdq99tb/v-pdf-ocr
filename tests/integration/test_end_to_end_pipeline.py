@@ -1270,8 +1270,8 @@ def test_us1_builtin_vietocr_config_zero_network_multi_chunk_both_profiles(
     assert c_acc["cnn"]["pretrained"] is False
     assert c_bal["cnn"]["hidden"] == 256
     assert c_acc["cnn"]["hidden"] == 256
-    assert c_bal["dataset"] == {"image_height": 32, "image_min_width": 32, "image_max_width": 512}
-    assert c_acc["dataset"] == {"image_height": 32, "image_min_width": 32, "image_max_width": 512}
+    assert c_bal["dataset"] == {"image_height": 32, "image_min_width": 32, "image_max_width": 1024}
+    assert c_acc["dataset"] == {"image_height": 32, "image_min_width": 32, "image_max_width": 1024}
     assert c_bal["predictor"]["beamsearch"] is False
     assert c_acc["predictor"]["beamsearch"] is False
     assert len(c_bal["vocab"]) == 229
@@ -1551,6 +1551,278 @@ def test_us1_v120_bookwide_auto_promotion_heavy_sig_strip_and_resume_e2e(
             assert "OLD_OVERFLOW_LINE" not in txt, f"Old overflow text survived on page {idx + 1}"
             assert f"CHƯƠNG {idx + 1}: NỘI DUNG NHẬN DẠNG TIẾNG VIỆT" in txt
             assert unicodedata.is_normalized("NFC", txt)
+
+
+def test_us1_v130_cached_export_repairs_2col_indent_cmap_and_nhuy_zero_reocr(
+    tmp_path: Path,
+    isolated_vpdf_env: dict[str, Path],
+) -> None:
+    """T007 (FR-001, FR-002, FR-003, FR-004, FR-006): Cache-only `export` on a pre-cached
+    2-column Vietnamese book with legacy unsorted column_index=0 lines, first-line indent
+    ('Sinh thái:'), '﴾4‐5 đôi﴿', '﴾ánh số 765﴿', and 'nhuy' repairs BOTH PDF and Markdown
+    deliverables with newly_ocred_pages == 0.
+    """
+    from conftest import _render_text_to_png_bytes
+
+    pw, ph = 595.0, 842.0
+    # Render dark text ink in both columns matching the cached boxes so ink-hit audit passes
+    ink_spec = [
+        (40.0, 130.0, "Gân bên (4-5 đôi) nhụy ngắn rõ", 11.0),
+        (40.0, 146.0, "đài hình chuông. Hoa (Ảnh số 765).", 11.0),
+        (54.0, 162.0, "Sinh thái: Cây Ma trá Wight mọc", 11.0),
+        (40.0, 178.0, "ở núi cao 5-7mm; thoái hoá, chuỳ.", 11.0),
+        (315.0, 130.0, "Cột phải bắt đầu sau cột trái hoàn", 11.0),
+        (315.0, 146.0, "toàn với tỷ lệ 4,5 và 15-20mm.", 11.0),
+    ]
+    png = _render_text_to_png_bytes(ink_spec, width=pw, height=ph, dpi=120)
+    src_pdf = tmp_path / "cached_2col_book.pdf"
+    with pymupdf.open() as d:
+        p = d.new_page(width=pw, height=ph)
+        p.insert_image(p.rect, stream=png)
+        d.save(str(src_pdf), garbage=4, deflate=True)
+
+    sha16 = cs.sha256_file(src_pdf)[:16]
+    cdir = cs.get_doc_cache_dir(sha16, "accurate", create=True)
+    # Seed legacy v1.2.0 cache entry with unsorted column_index=0, CMap leaks, double spaces, nhuy, (ánh số)
+    legacy_lines = [
+        {"bbox_pt": [40.0, 120.0, 275.0, 132.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Gân bên  ﴾4‐5 đôi﴿  nhuy ngắn rõ", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [315.0, 120.0, 545.0, 132.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Cột phải  bắt đầu sau cột trái hoàn", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 136.0, 272.0, 148.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "đài hình chuông. hoa ﴾ánh số 765﴿.", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [315.0, 136.0, 540.0, 148.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "toàn với tỷ lệ 4,5 và 15-20mm.", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [54.0, 152.0, 275.0, 164.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Sinh thái: Cây Ma trá Wight mọc", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 168.0, 260.0, 180.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "ở núi cao 5-7mm ; thoái hoá , chuỳ.", "confidence": 0.96, "column_index": 0},
+    ]
+    cs.save_page_cache_entry(
+        cdir,
+        {
+            "schema_version": "1.0",
+            "doc_sha256_16": sha16,
+            "profile": "accurate",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": pw,
+            "height_pt": ph,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": legacy_lines,
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        },
+    )
+
+    env = {
+        "VPDF_TEMP_DIR": str(isolated_vpdf_env["temp_dir"]),
+        "VPDF_CACHE_DIR": str(isolated_vpdf_env["cache_dir"]),
+        "VPDF_OCR_MOCK_BACKEND": "1",
+    }
+    res = _run_vpdf_cli(
+        ["export", "--pdf", str(src_pdf), "--format", "both", "--profile", "accurate"],
+        env_extra=env,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    receipt = json.loads(res.stdout)
+    validate_against_schema(receipt, "VerificationReceipt")
+    assert receipt["status"] == "PASS"
+    assert receipt["newly_ocred_pages"] == 0
+    assert receipt["cached_pages_reused"] == 1
+    assert receipt["tool_version"] == "1.3.0"
+
+    out_pdf = tmp_path / "cached_2col_book_ocr.pdf"
+    out_md = tmp_path / "cached_2col_book.md"
+    assert out_pdf.is_file() and out_md.is_file()
+
+    with pymupdf.open(str(out_pdf)) as doc:
+        pdf_txt = doc[0].get_text("text")
+        assert unicodedata.is_normalized("NFC", pdf_txt)
+        assert "  " not in pdf_txt
+        for leak in ("\ufd3e", "\ufd3f", "\u2010", "\u037e", "\u00a0"):
+            assert leak not in pdf_txt
+        assert "(4-5 đôi)" in pdf_txt
+        assert "nhụy ngắn" in pdf_txt
+        assert "(Ảnh số 765)." in pdf_txt
+        assert "Ma trá Wight" in pdf_txt
+        assert "5-7mm; thoái hoá, chuỳ." in pdf_txt
+        assert pdf_txt.index("thoái hoá, chuỳ.") < pdf_txt.index("Cột phải bắt đầu")
+
+    md_txt = out_md.read_text(encoding="utf-8")
+    assert unicodedata.is_normalized("NFC", md_txt)
+    assert "  " not in md_txt
+    assert "(Ảnh số 765).\n\nSinh thái: Cây Ma trá Wight mọc ở núi cao 5-7mm; thoái hoá, chuỳ." in md_txt
+    assert md_txt.index("thoái hoá, chuỳ.") < md_txt.index("Cột phải bắt đầu sau cột trái hoàn toàn với tỷ lệ 4,5 và 15-20mm.")
+
+
+def test_us2_v130_worker_crop_padding_1024_width_and_column_cleaned_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T011 (FR-005, FR-006): Verify worker image_max_width == 1024, neighbor-clamped
+    _compute_padded_crop_box() preserving unpadded bbox_pt/quad_pt, and column-ordered
+    clean_ocr_line_text_vn() on saved PageCacheEntry items.
+    """
+    import contextlib
+    import types
+
+    # 1. Config image_max_width raised to 1024 for both profiles
+    assert worker._build_builtin_vietocr_config("balanced")["dataset"]["image_max_width"] == 1024
+    assert worker._build_builtin_vietocr_config("accurate")["dataset"]["image_max_width"] == 1024
+
+    # 2. Neighbor-clamped crop padding helper checks
+    boxes_upright = [
+        (100, 100, 400, 130),  # box_h = 30 -> ideal pad_y=5, pad_x=4; gap below to idx 1 is 4 px -> clamp bot <= 1
+        (100, 134, 400, 164),  # gap above to idx 0 is 4 px -> clamp top <= 1; no box below -> full bot pad 5
+        (500, 131, 800, 161),  # non-overlapping right column -> MUST NOT clamp idx 0 or idx 1!
+        (100, 2, 400, 22),     # near top image border -> clamped to >= 0
+    ]
+    p0 = worker._compute_padded_crop_box(0, boxes_upright, 1000, 1200)
+    p1 = worker._compute_padded_crop_box(1, boxes_upright, 1000, 1200)
+    p3 = worker._compute_padded_crop_box(3, boxes_upright, 1000, 1200)
+    assert p0 == (96, 95, 404, 131), f"Unexpected padded box 0: {p0}"
+    assert p1 == (96, 133, 404, 169), f"Unexpected padded box 1: {p1}"
+    assert p0[3] < p1[1], "Neighbor-clamped crops must not bleed into each other"
+    assert p3[1] == 0 and p3[0] == 97 and p3[2] == 403 and p3[3] == 26
+
+    # 3. End-to-end _RealOpticalEngine.ocr_page() on 2-column page verifies padded recognition crop,
+    #    unpadded bbox_pt/quad_pt, clean_ocr_line_text_vn(), and persisted column_index ordering!
+    recorded_crops: list[tuple[int, int, int, int]] = []
+
+    class _TrackImg:
+        def __init__(self, width: int, height: int, box: tuple[int, int, int, int] | None = None) -> None:
+            self.width = int(width)
+            self.height = int(height)
+            self.box = box
+
+        def crop(self, box: tuple[int, int, int, int]) -> "_TrackImg":
+            recorded_crops.append(box)
+            return _TrackImg(max(1, box[2] - box[0]), max(1, box[3] - box[1]), box=box)
+
+        def rotate(self, _angle: float, expand: bool = True, fillcolor: Any = None) -> "_TrackImg":
+            return _TrackImg(self.width, self.height, box=self.box)
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil_image.frombytes = lambda _m, sz, _s: _TrackImg(sz[0], sz[1])  # type: ignore[attr-defined]
+    fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+    fake_np = types.ModuleType("numpy")
+    fake_np.array = lambda img: img  # type: ignore[attr-defined]
+
+    class _StubModel:
+        def float(self) -> "_StubModel":
+            return self
+
+        def to(self, _dev: str) -> "_StubModel":
+            return self
+
+    class _StubPredictor:
+        def __init__(self, cfg: Any) -> None:
+            self.config = cfg
+            self.device = cfg["device"]
+            self.model = _StubModel()
+
+        def predict_batch(self, crops: list[_TrackImg], return_prob: bool = True) -> tuple[list[str], list[float]]:
+            texts: list[str] = []
+            for c in crops:
+                assert c.box is not None
+                bx0, by0, _bx1, _by1 = c.box
+                is_left = bx0 < 500
+                is_top = by0 < 480
+                if is_left and is_top:
+                    texts.append("Gân bên  ﴾4‐5 đôi﴿  nhuy ngắn")
+                elif is_left and not is_top:
+                    texts.append("Xem ﴾ánh số 765﴿ . hoa màu trắng")
+                elif not is_left and is_top:
+                    texts.append("Cột phải dòng một Ma trá Wight")
+                else:
+                    texts.append("Cột phải dòng hai thoái hoá chuỳ")
+            return (texts, [0.96] * len(crops))
+
+    class _TwoColRapid:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __call__(self, img: _TrackImg, **_kw: Any) -> tuple[list[Any], float]:
+            # Interleaved 2-column boxes (left [0.08..0.44], right [0.54..0.90]) with clear vertical spacing
+            w, h = float(img.width), float(img.height)
+            return (
+                [
+                    [[w * 0.08, h * 0.20], [w * 0.44, h * 0.20], [w * 0.44, h * 0.22], [w * 0.08, h * 0.22]],
+                    [[w * 0.54, h * 0.20], [w * 0.90, h * 0.20], [w * 0.90, h * 0.22], [w * 0.54, h * 0.22]],
+                    [[w * 0.08, h * 0.26], [w * 0.44, h * 0.26], [w * 0.44, h * 0.28], [w * 0.08, h * 0.28]],
+                    [[w * 0.54, h * 0.26], [w * 0.90, h * 0.26], [w * 0.90, h * 0.28], [w * 0.54, h * 0.28]],
+                ],
+                0.01,
+            )
+
+        def text_cls(self, crops: list[_TrackImg]) -> tuple[list[_TrackImg], list[list[Any]], float]:
+            return (crops, [["0", 0.99] for _ in crops], 0.005)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.inference_mode = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)  # type: ignore[attr-defined]
+    fake_torch.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(enable_flash_sdp=lambda _f: None))  # type: ignore[attr-defined]
+    fake_rapid = types.ModuleType("rapidocr_onnxruntime")
+    fake_rapid.RapidOCR = _TwoColRapid  # type: ignore[attr-defined]
+    fake_vietocr = types.ModuleType("vietocr")
+    fake_vietocr_tool = types.ModuleType("vietocr.tool")
+    fake_vietocr_cfg = types.ModuleType("vietocr.tool.config")
+    fake_vietocr_cfg.Cfg = types.SimpleNamespace()  # type: ignore[attr-defined]
+    fake_vietocr_pred = types.ModuleType("vietocr.tool.predictor")
+    fake_vietocr_pred.Predictor = _StubPredictor  # type: ignore[attr-defined]
+
+    cache_dir = tmp_path / "us2_cache"
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    (models_dir / "vgg_seq2seq.pth").write_bytes(b"0" * 1_000_050)
+    monkeypatch.setenv("VPDF_CACHE_DIR", str(cache_dir))
+
+    for mod_name, mod_obj in (
+        ("PIL", fake_pil),
+        ("PIL.Image", fake_pil_image),
+        ("numpy", fake_np),
+        ("torch", fake_torch),
+        ("rapidocr_onnxruntime", fake_rapid),
+        ("vietocr", fake_vietocr),
+        ("vietocr.tool", fake_vietocr_tool),
+        ("vietocr.tool.config", fake_vietocr_cfg),
+        ("vietocr.tool.predictor", fake_vietocr_pred),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    scan_pdf = make_scanned_pdf(tmp_path / "us2_2col_worker.pdf", page_texts=[["Trang 2 cột worker"]], dpi=150)
+    monkeypatch.setenv("VPDF_OCR_MOCK_BACKEND", "0")
+    summary = worker.process_pages(
+        pdf_path=scan_pdf,
+        pages=[1],
+        profile="balanced",
+        cache_dir=cache_dir,
+        device="cpu",
+        batch_size=8,
+    )
+    assert summary["status"] == "OK"
+    entry = cs.load_page_cache_entry(cache_dir, 1)
+    assert entry is not None
+    validate_against_schema(entry, "PageCacheEntry")
+
+    lines = entry["lines"]
+    assert len(lines) == 4
+    # Persisted reading order: Column 1 (left) first, then Column 2 (right)!
+    assert [ln["column_index"] for ln in lines] == [1, 1, 2, 2]
+    assert lines[0]["text_nfc"] == "Gân bên (4-5 đôi) nhụy ngắn"
+    assert lines[1]["text_nfc"] == "Xem (Ảnh số 765). Hoa màu trắng"
+    assert lines[2]["text_nfc"] == "Cột phải dòng một Ma trá Wight"
+    assert lines[3]["text_nfc"] == "Cột phải dòng hai thoái hoá chuỳ"
+
+    # Unpadded bbox_pt must stay at exact 0.20..0.22 of 842 pt (height ~16.84 pt, NOT padded!)
+    assert abs(lines[0]["bbox_pt"][1] - 842.0 * 0.20) <= 1.0
+    assert abs(lines[0]["bbox_pt"][3] - 842.0 * 0.22) <= 1.0
+    # Recognition crops MUST have been padded beyond unpadded height (~2% of rendered height)
+    # Last 4 crops in recorded_crops are the VietOCR recognition crops (first 4 were orientation samples)
+    rec_crops = recorded_crops[-4:]
+    assert all((c[3] - c[1]) > int(round((842.0 * 173.0 / 72.0) * 0.02)) + 4 for c in rec_crops)
+
+
 
 
 

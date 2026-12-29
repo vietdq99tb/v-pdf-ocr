@@ -880,4 +880,265 @@ def test_us2_strip_page_text_removes_over_700pt_oob_spans_preserving_pixels(tmp_
         assert pix_after.samples == bytes_before, "Raster scan pixels changed during full-extent fill=False strip!"
 
 
+_VIETNAMESE_134_LETTERS = (
+    "àÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬ"
+    "đĐ"
+    "èÈẻẺẽẼéÉẹẸêÊềỀểỂễỄếẾệỆ"
+    "ìÌỉỈĩĨíÍịỊ"
+    "òÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢ"
+    "ùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰ"
+    "ỳỲỷỶỹỸýÝỵỴ"
+)
+_ASCII_94_PRINTABLE = "".join(chr(cp) for cp in range(0x21, 0x7F))
+
+
+def test_us1_v130_two_column_pdf_reading_order_and_first_line_indent_blocks(
+    tmp_path: Path,
+) -> None:
+    """T005 (FR-001, FR-002): 2-column Searchable PDF MUST emit Column 1 before Column 2
+    (0 cross-column interleaving) and split first-line-indented paragraphs (e.g. 'Sinh thái:')
+    with 0 pt extra vertical gap into independent BT...ET text blocks.
+    """
+    pdf_path = make_scanned_pdf(tmp_path / "two_col_v130.pdf", page_texts=[["Trang 2 cột mẫu"]], dpi=72)
+    out_path = tmp_path / "two_col_v130_ocr.pdf"
+    src_sha = cs.sha256_file(pdf_path)
+
+    # Interleaved raw lines (all initially column_index=0) across left [40..275] & right [315..550]
+    raw_lines = [
+        {"bbox_pt": [40.0, 120.0, 275.0, 132.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Cột trái đoạn một dòng một dài đủ biên phải", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [315.0, 120.0, 550.0, 132.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Cột phải đoạn một dòng một bắt đầu sau", "confidence": 0.96, "column_index": 0},
+        # >= 88% fill terminal line (width 235, ends at 272 -> fill = 232/235 = 0.987)
+        {"bbox_pt": [40.0, 136.0, 272.0, 148.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "kết thúc câu hoàn chỉnh sát lề phải cột trái.", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [315.0, 136.0, 548.0, 148.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "nội dung cột phải tiếp tục dòng thứ hai.", "confidence": 0.96, "column_index": 0},
+        # Identical gap_y = 4.0 pt (0 pt extra vertical gap!), marked ONLY by first-line indent (x0=54 vs 40)
+        {"bbox_pt": [54.0, 152.0, 275.0, 164.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Sinh thái: Cây mọc hoang ở vùng núi cao", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [315.0, 152.0, 535.0, 164.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Cột phải kết thúc ở cuối cột bên phải.", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 168.0, 220.0, 180.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "và ra hoa vào mùa hè hàng năm.", "confidence": 0.96, "column_index": 0},
+    ]
+
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "accurate",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": raw_lines,
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    writer.write_searchable_pdf(pdf_path, out_path, entries)
+    with pymupdf.open(str(out_path)) as doc:
+        page = doc[0]
+        extracted = page.get_text("text")
+        assert extracted.index("mùa hè hàng năm.") < extracted.index("Cột phải đoạn một"), (
+            f"2-column text interleaved horizontally:\n{extracted}"
+        )
+
+        # Verify BT...ET streams split first-line-indented 'Sinh thái:' into a separate block/stream
+        stream_bytes = page.read_contents().decode("latin-1", errors="ignore")
+        bt_count = stream_bytes.count("\nBT\n") + (1 if stream_bytes.startswith("BT\n") else 0)
+        assert bt_count >= 3, f"Expected >= 3 independent BT...ET blocks (2 left paragraphs + 1 right), got {bt_count}"
+
+        blocks = [b[4].strip() for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
+        idx_para1 = next(i for i, t in enumerate(blocks) if "sát lề phải cột trái." in t)
+        idx_sinhthai = next(i for i, t in enumerate(blocks) if "Sinh thái:" in t)
+        idx_right = next(i for i, t in enumerate(blocks) if "Cột phải đoạn một" in t)
+        assert idx_para1 < idx_sinhthai < idx_right, f"Unexpected block segmentation: {blocks!r}"
+        assert "Sinh thái:" not in blocks[idx_para1]
+
+
+def test_us1_v130_two_stage_hybrid_228_char_roundtrip_and_arial_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T005 (FR-003): Hybrid Base-14 helv + Vietnamese TrueType MUST round-trip all 94 printable ASCII
+    chars and all 134 Vietnamese NFC letters 1:1 with zero CMap leaks, while Stage A still rejects
+    broken legacy arial.ttf when passed via VPDF_FONT_PATH.
+    """
+    import sys
+
+    assert len(_ASCII_94_PRINTABLE) == 94
+    assert len(_VIETNAMESE_134_LETTERS) == 134
+
+    resolved = writer.resolve_vietnamese_font_path()
+    ok, reason = writer._font_passes_nfc_cmap_self_test(resolved)
+    assert ok is True, f"Two-stage self-test failed for {resolved}: {reason}"
+
+    if sys.platform == "win32":
+        arial_path = Path(r"C:\Windows\Fonts\arial.ttf")
+        if arial_path.is_file():
+            ok_arial, _ = writer._font_passes_nfc_cmap_self_test(str(arial_path))
+            if not ok_arial:
+                monkeypatch.setenv("VPDF_FONT_PATH", str(arial_path))
+                with pytest.raises(ValueError, match="VPDF_FONT_PATH"):
+                    writer.resolve_vietnamese_font_path()
+                monkeypatch.delenv("VPDF_FONT_PATH", raising=False)
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=700.0, height=300.0)
+    probe_lines = [
+        {"bbox_pt": [20.0, 40.0, 660.0, 56.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": _ASCII_94_PRINTABLE[:47]},
+        {"bbox_pt": [20.0, 70.0, 660.0, 86.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": _ASCII_94_PRINTABLE[47:]},
+        {"bbox_pt": [20.0, 100.0, 660.0, 116.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": _VIETNAMESE_134_LETTERS[:67]},
+        {"bbox_pt": [20.0, 130.0, 660.0, 146.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": _VIETNAMESE_134_LETTERS[67:]},
+        {"bbox_pt": [20.0, 165.0, 660.0, 181.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "(4-5 đôi); (Ảnh số 765); 5-7mm; 15-20mm."},
+    ]
+    writer.embed_invisible_text_lines(page, probe_lines, font_path=resolved)
+    extracted = page.get_text("text")
+    doc.close()
+
+    assert unicodedata.is_normalized("NFC", extracted)
+    for bad_ch in ("\ufd3e", "\ufd3f", "\u2010", "\u2011", "\u00ad", "\u037e", "\u00a0"):
+        assert bad_ch not in extracted, f"CMap corruption character U+{ord(bad_ch):04X} leaked into PDF text"
+
+    extracted_nospace = "".join(extracted.split())
+    for ch in _ASCII_94_PRINTABLE:
+        assert ch in extracted_nospace, f"ASCII char {ch!r} (0x{ord(ch):02X}) lost in PDF round-trip"
+    for ch in _VIETNAMESE_134_LETTERS:
+        assert ch in extracted_nospace, f"Vietnamese char {ch!r} (U+{ord(ch):04X}) lost in PDF round-trip"
+    assert "(4-5 đôi); (Ảnh số 765); 5-7mm; 15-20mm." in extracted
+
+
+def test_us1_v130_single_space_justified_placement_and_ink_hit(tmp_path: Path) -> None:
+    """T005 (FR-004): Justified lines MUST extract 0 duplicate spaces ('  ') while keeping
+    >= 98% word-to-ink alignment hit rate on standard printed pages.
+    """
+    import _verifier as verifier
+
+    pw, ph = 595.0, 842.0
+    resolved = writer.resolve_vietnamese_font_path()
+    # Render 10 realistic justified Vietnamese lines visibly onto a raster page (including sparse gaps)
+    sample_lines = [
+        ("Cây gỗ nhỏ cao khoảng năm mét", [50.0, 80.0, 320.0, 94.0]),
+        ("Lá mọc cách hình bầu dục nhọn", [50.0, 102.0, 320.0, 116.0]),
+        ("Đài có năm thùy nhỏ màu trắng", [50.0, 124.0, 320.0, 138.0]),
+        ("Tràng hợp thành ống ngắn đều", [50.0, 146.0, 320.0, 160.0]),
+        ("Nhụy ngắn hơn cánh hoa rõ rệt", [50.0, 168.0, 320.0, 182.0]),
+        ("Quả mọng hình cầu nhỏ màu đỏ", [50.0, 190.0, 320.0, 204.0]),
+        ("Hạt nhiều góc cạnh màu nâu đậm", [50.0, 212.0, 320.0, 226.0]),
+        ("Sinh thái rừng núi ẩm phía bắc", [50.0, 234.0, 320.0, 248.0]),
+        ("Ra hoa tháng tư đến tháng sáu", [50.0, 256.0, 320.0, 270.0]),
+        ("Bốn từ rất thưa", [50.0, 278.0, 250.0, 292.0]),
+    ]
+    ocr_lines = [
+        {
+            "bbox_pt": bbox,
+            "quad_pt": None,
+            "angle_deg": 0.0,
+            "text_nfc": txt,
+            "confidence": 0.98,
+            "column_index": 0,
+        }
+        for txt, bbox in sample_lines
+    ]
+
+    # Render visible ink matching the exact justified boxes (render_mode=0) into a rasterized scanned PDF
+    vec = pymupdf.open()
+    vp = vec.new_page(width=pw, height=ph)
+    vp.draw_rect(vp.rect, color=None, fill=(1.0, 1.0, 1.0))
+    writer.embed_invisible_text_lines(vp, ocr_lines, font_path=resolved, render_mode=0)
+    png = vp.get_pixmap(dpi=120, alpha=False).tobytes("png")
+    vec.close()
+
+    scan_pdf = tmp_path / "justified_scan.pdf"
+    out_pdf = tmp_path / "justified_scan_ocr.pdf"
+    with pymupdf.open() as d:
+        p = d.new_page(width=pw, height=ph)
+        p.insert_image(p.rect, stream=png)
+        d.save(str(scan_pdf), garbage=4, deflate=True)
+
+    src_sha = cs.sha256_file(scan_pdf)
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "accurate",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": pw,
+            "height_pt": ph,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": ocr_lines,
+            "mean_confidence": 0.98,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+    writer.write_searchable_pdf(scan_pdf, out_pdf, entries, font_path=resolved)
+
+    with pymupdf.open(str(out_pdf)) as doc:
+        page = doc[0]
+        extracted = page.get_text("text")
+        assert "  " not in extracted, f"Duplicate space found in justified extraction:\n{extracted!r}"
+        assert "\u00a0" not in extracted
+        for txt, _bbox in sample_lines:
+            assert txt in extracted
+
+        # Verify ink alignment >= 98% across all words
+        words = page.get_text("words", clip=pymupdf.INFINITE_RECT())
+        hits, eligible = verifier._page_words_core_ink_stats(page, words)
+        assert eligible >= 40
+        assert (hits / eligible) >= 0.98, f"Expected >= 98% ink hit, got {hits}/{eligible} ({hits/eligible:.4f})"
+
+
+def test_us1_v130_legacy_cache_export_repair_in_pdf_layer_writer(tmp_path: Path) -> None:
+    """T005 (FR-006): Writing a PDF from legacy cache lines repairs CMap leaks, double spaces,
+    'nhuy' -> 'nhụy', '(ánh số N)' -> '(Ảnh số N)', and 2-column reading order automatically.
+    """
+    pdf_path = make_scanned_pdf(tmp_path / "legacy_repair.pdf", page_texts=[["Trang mẫu"]], dpi=72)
+    out_path = tmp_path / "legacy_repair_ocr.pdf"
+    src_sha = cs.sha256_file(pdf_path)
+
+    legacy_lines = [
+        {"bbox_pt": [40.0, 120.0, 270.0, 132.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Gân bên ﴾4‐5 đôi﴿  nhuy ngắn.", "confidence": 0.95, "column_index": 0},
+        {"bbox_pt": [310.0, 120.0, 540.0, 132.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Cột phải Ma trá Wight  5-7mm.", "confidence": 0.95, "column_index": 0},
+        {"bbox_pt": [40.0, 138.0, 270.0, 150.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Xem hình ﴾ánh số 765﴿ ; chuỳ vẩy.", "confidence": 0.95, "column_index": 0},
+        {"bbox_pt": [310.0, 138.0, 540.0, 150.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Cột phải thoái hoá  15-20mm.", "confidence": 0.95, "column_index": 0},
+    ]
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "accurate",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": legacy_lines,
+            "mean_confidence": 0.95,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+    writer.write_searchable_pdf(pdf_path, out_path, entries)
+    with pymupdf.open(str(out_path)) as doc:
+        extracted = doc[0].get_text("text")
+        assert "(4-5 đôi)" in extracted
+        assert "nhụy ngắn." in extracted
+        assert "(Ảnh số 765); chuỳ vẩy." in extracted
+        assert "Ma trá Wight 5-7mm." in extracted
+        assert "thoái hoá 15-20mm." in extracted
+        assert "  " not in extracted
+        for leak in ("\ufd3e", "\ufd3f", "\u2010", "\u037e", "\u00a0"):
+            assert leak not in extracted
+        assert extracted.index("(Ảnh số 765)") < extracted.index("Cột phải Ma trá")
+
+
+
 
