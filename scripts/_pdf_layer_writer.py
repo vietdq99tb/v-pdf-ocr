@@ -519,12 +519,7 @@ def embed_invisible_text_lines(
         else:
             lh = max(1.0, y1 - y0)
             is_list = bool(_PDF_LIST_ITEM_RE.match(text_nfc))
-            is_head = bool(
-                median_h > 0
-                and lh >= 1.25 * median_h
-                and len(text_nfc) <= 140
-                and not text_nfc.endswith((",", ";"))
-            )
+            is_head = vn.heading_level(text_nfc, lh, median_h) > 0
             if prev_h_line is not None:
                 c_idx = int(line.get("column_index", 0))
                 c_min_left, c_width = col_bounds.get(c_idx, (x0, max(1.0, x1 - x0)))

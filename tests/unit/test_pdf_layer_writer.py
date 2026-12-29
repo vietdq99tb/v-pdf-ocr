@@ -1140,5 +1140,93 @@ def test_us1_v130_legacy_cache_export_repair_in_pdf_layer_writer(tmp_path: Path)
         assert extracted.index("(Ảnh số 765)") < extracted.index("Cột phải Ma trá")
 
 
+def test_t022_structural_headings_at_body_size_flush_isolated_bt_et_blocks(
+    tmp_path: Path,
+) -> None:
+    """T022 (FR-002 / data-model.md §1): Structural headings at body size (CHƯƠNG, MỤC,
+    1.2 ..., 1.2.1 ...) and >= 1.18 * median_h headings with 0 pt extra vertical gap MUST
+    flush into isolated BT...ET text blocks via shared vn.heading_level() without merging
+    into adjacent body paragraphs, while ordinary multi-line body paragraphs stay merged.
+    """
+    import re
+    import _markdown_exporter as md_exp
+    import _vn_text as vn
+
+    # Verify centralized heading_level in _vn_text shared with _markdown_exporter
+    assert hasattr(vn, "heading_level")
+    assert md_exp._heading_level is vn.heading_level
+    assert vn.heading_level("CHƯƠNG 1: ĐẠI CƯƠNG THỰC VẬT HỌC", 12.0, 12.0) == 1
+    assert vn.heading_level("MỤC 1.2: HÌNH THÁI CƠ QUAN SINH DƯỠNG", 12.0, 12.0) == 2
+    assert vn.heading_level("1.2 Phân loại thực vật", 12.0, 12.0) == 2
+    assert vn.heading_level("1.2.1 Chi Maesa", 12.0, 12.0) == 3
+    assert vn.heading_level("Tổng quan sinh học thực vật", 14.5, 12.0) == 2
+    assert vn.heading_level("Đoạn văn bình thường ở cỡ chữ thân bài", 12.0, 12.0) == 0
+
+    pdf_path = make_scanned_pdf(tmp_path / "headings_body_size.pdf", page_texts=[["Trang tiêu đề"]], dpi=72)
+    out_path = tmp_path / "headings_body_size_ocr.pdf"
+    src_sha = cs.sha256_file(pdf_path)
+
+    # All body/heading lines share 12.0 pt height (except one 14.5 pt = 1.21x heading) and 3.0 pt
+    # uniform vertical spacing (0 pt extra gap) with full-width non-terminal preceding lines so
+    # ONLY structural heading detection can isolate the headings into dedicated BT...ET blocks.
+    lines = [
+        {"bbox_pt": [40.0, 100.0, 540.0, 112.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Đoạn văn mở đầu trước tiêu đề chương kéo dài sát lề phải trang", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 115.0, 320.0, 127.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "CHƯƠNG 1: ĐẠI CƯƠNG THỰC VẬT HỌC", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 130.0, 540.0, 142.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Nội dung trình bày ngay sau chương một kéo dài sát lề phải trang", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 145.0, 340.0, 157.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "MỤC 1.2: HÌNH THÁI CƠ QUAN SINH DƯỠNG", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 160.0, 540.0, 172.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Chi tiết mô tả lá và thân kéo dài tới sát biên phải của trang", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 175.0, 290.0, 187.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "1.2 Phân loại thực vật", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 190.0, 260.0, 202.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "1.2.1 Chi Maesa", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 205.0, 540.0, 217.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Loài cây gỗ nhỏ phân bố rộng khắp các vùng núi phía bắc và", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 220.0, 540.0, 232.0], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "ra hoa kết quả ổn định vào mùa hè hằng năm trên núi cao", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 235.0, 310.0, 249.5], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Tổng quan sinh học thực vật", "confidence": 0.96, "column_index": 0},
+        {"bbox_pt": [40.0, 252.5, 520.0, 264.5], "quad_pt": None, "angle_deg": 0.0, "text_nfc": "Mô tả chi tiết tiếp nối ngay sau tiêu đề cỡ lớn hơn.", "confidence": 0.96, "column_index": 0},
+    ]
+    entries = {
+        1: {
+            "schema_version": "1.0",
+            "doc_sha256_16": src_sha[:16],
+            "profile": "accurate",
+            "page_num": 1,
+            "routing_mode": "scanned_image",
+            "legacy_encoding": None,
+            "width_pt": 595.0,
+            "height_pt": 842.0,
+            "rotation_deg": 0,
+            "is_2up_spread": False,
+            "lines": lines,
+            "mean_confidence": 0.96,
+            "complexity_flags": [],
+            "vision_override": None,
+            "updated_at_utc": cs.utc_now_iso(),
+        }
+    }
+
+    writer.write_searchable_pdf(pdf_path, out_path, entries)
+    with pymupdf.open(str(out_path)) as doc:
+        page = doc[0]
+        stream_text = page.read_contents().decode("latin-1", errors="ignore")
+        bt_blocks = re.findall(r"(?:^|\n)BT\n(.*?)\nET(?:\n|$)", stream_text, flags=re.DOTALL)
+        # Expected 10 isolated BT...ET blocks:
+        # [0]=body1, [1]=CHƯƠNG 1, [2]=body2, [3]=MỤC 1.2, [4]=body3, [5]=1.2, [6]=1.2.1,
+        # [7]=body4+body5 (merged 2-line paragraph), [8]=1.21x heading, [9]=body6
+        assert len(bt_blocks) == 10, f"Expected 10 BT...ET blocks, got {len(bt_blocks)}"
+
+        # Verify distinct baseline Y coordinates inside each BT...ET stream:
+        # every heading block MUST contain exactly 1 baseline Y, while the 2-line body paragraph
+        # at index 7 MUST contain 2 distinct baseline Y values.
+        tm_y_re = re.compile(r"[-+]?\d+(?:\.\d+)?\s+([-+]?\d+(?:\.\d+)?)\s+Tm\b")
+        y_counts = [len({round(float(y), 1) for y in tm_y_re.findall(blk)}) for blk in bt_blocks]
+        assert y_counts == [1, 1, 1, 1, 1, 1, 1, 2, 1, 1], f"Unexpected lines per BT...ET block: {y_counts}"
+
+        extracted = page.get_text("text")
+        assert "CHƯƠNG 1: ĐẠI CƯƠNG THỰC VẬT HỌC" in extracted
+        assert "MỤC 1.2: HÌNH THÁI CƠ QUAN SINH DƯỠNG" in extracted
+        assert "1.2 Phân loại thực vật" in extracted
+        assert "1.2.1 Chi Maesa" in extracted
+        assert "Tổng quan sinh học thực vật" in extracted
+
+
+
 
 

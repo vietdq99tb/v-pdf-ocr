@@ -173,7 +173,17 @@ _DIGIT_RUN_RE = re.compile(r"\d+")
 _CHROME_PUNCT_RE = re.compile(r"[^\w\s#]+", re.UNICODE)
 _MULTI_WS_RE = re.compile(r"\s+")
 
-# Shared paragraph & post-OCR cleanup patterns (v1.3.0)
+# Shared paragraph, structural heading & post-OCR cleanup patterns (v1.3.0)
+_HEADING_L1_RE = re.compile(
+    r"^(?:PHẦN|CHƯƠNG|LỜI\s+NÓI\s+ĐẦU|LỜI\s+GIỚI\s+THIỆU|MỤC\s+LỤC|PHỤ\s+LỤC|"
+    r"TÀI\s+LIỆU\s+THAM\s+KHẢO|PART|CHAPTER)\b",
+    re.IGNORECASE,
+)
+_HEADING_L2_RE = re.compile(
+    r"^(?:MỤC|BÀI|SECTION|ĐIỀU|\d+\.\d+\.?)\s+\S",
+    re.IGNORECASE,
+)
+_HEADING_L3_RE = re.compile(r"^\d+\.\d+\.\d+\.?\s+\S")
 _TERMINAL_PUNCT_RE = re.compile(r'[.!?…:"”»]\s*$')
 _UPPER_COLON_LABEL_RE = re.compile(r"^[^\W\d_][^\n:]{0,40}:", re.UNICODE)
 _UPPER_WORD_LEAD_RE = re.compile(r"^[^\W\d_][\w'-]*\s+\S", re.UNICODE)
@@ -768,6 +778,24 @@ def assign_columns_and_order(
 
     working.sort(key=lambda ln: (int(ln["column_index"]), float(ln["bbox_pt"][1]), float(ln["bbox_pt"][0])))
     return working
+
+
+def heading_level(text: str, height: float, median_h: float) -> int:
+    """Classify Vietnamese/English structural heading level (0 = body, 1 = H1, 2 = H2, 3 = H3)."""
+    s = text.strip()
+    if not s or len(s) > 140:
+        return 0
+    if _HEADING_L1_RE.match(s):
+        return 1
+    if _HEADING_L3_RE.match(s) and not s.endswith(","):
+        return 3
+    if _HEADING_L2_RE.match(s) and not s.endswith(","):
+        return 2
+    if median_h > 0 and height >= 1.32 * median_h and not s.endswith((".", ",", ";")):
+        return 1
+    if median_h > 0 and height >= 1.18 * median_h and len(s) <= 100 and not s.endswith((",", ";")):
+        return 2
+    return 0
 
 
 def _starts_with_upper_lead_in(text: str) -> bool:

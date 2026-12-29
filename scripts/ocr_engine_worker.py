@@ -718,6 +718,11 @@ def _compute_padded_crop_box(
         elif oy0 >= uy1:
             vgap = oy0 - uy1
             pad_y_bot = min(pad_y_bot, int(math.floor(0.45 * vgap)))
+        else:
+            if oy0 < uy0 < oy1:
+                pad_y_top = 0
+            if oy0 < uy1 < oy1:
+                pad_y_bot = 0
 
     return (
         max(0, ux0 - pad_x),

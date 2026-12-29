@@ -22,19 +22,13 @@ _STANDALONE_PAGE_NUM_RE = re.compile(
     r"^\s*(?:[-–—]\s*)?(?:trang|page|tr\.?|p\.?)?\s*(?:\d{1,5}|[ivxlcdm]{1,7})(?:\s*[-–—])?\s*$",
     re.IGNORECASE,
 )
-_HEADING_L1_RE = re.compile(
-    r"^(?:PHẦN|CHƯƠNG|LỜI\s+NÓI\s+ĐẦU|LỜI\s+GIỚI\s+THIỆU|MỤC\s+LỤC|PHỤ\s+LỤC|"
-    r"TÀI\s+LIỆU\s+THAM\s+KHẢO|PART|CHAPTER)\b",
-    re.IGNORECASE,
-)
-_HEADING_L2_RE = re.compile(
-    r"^(?:MỤC|BÀI|SECTION|ĐIỀU|\d+\.\d+\.?)\s+\S",
-    re.IGNORECASE,
-)
-_HEADING_L3_RE = re.compile(r"^\d+\.\d+\.\d+\.?\s+\S")
 _LIST_ITEM_RE = re.compile(r"^(?:[-•*+–—]\s+|\(?[a-zđ0-9]{1,3}[\)\.]\s+)", re.IGNORECASE)
 
-# Re-export shared 2-column reading-order helper from _vn_text for caller compatibility
+# Re-export shared 2-column reading-order & structural heading helpers from _vn_text for caller compatibility
+_HEADING_L1_RE = vn._HEADING_L1_RE
+_HEADING_L2_RE = vn._HEADING_L2_RE
+_HEADING_L3_RE = vn._HEADING_L3_RE
+_heading_level = vn.heading_level
 assign_columns_and_order = vn.assign_columns_and_order
 
 
@@ -94,23 +88,6 @@ def _detect_recurring_chrome_keys(
     return {k for k, cnt in page_key_counts.items() if cnt >= threshold}
 
 
-def _heading_level(text: str, height: float, median_h: float) -> int:
-    s = text.strip()
-    if not s or len(s) > 140:
-        return 0
-    if _HEADING_L1_RE.match(s):
-        return 1
-    if _HEADING_L3_RE.match(s) and not s.endswith(","):
-        return 3
-    if _HEADING_L2_RE.match(s) and not s.endswith(","):
-        return 2
-    if median_h > 0 and height >= 1.32 * median_h and not s.endswith((".", ",", ";")):
-        return 1
-    if median_h > 0 and height >= 1.18 * median_h and len(s) <= 100 and not s.endswith((",", ";")):
-        return 2
-    return 0
-
-
 def _merge_column_lines(
     col_lines: list[dict[str, Any]],
     median_h: float,
@@ -142,7 +119,7 @@ def _merge_column_lines(
         if not txt:
             continue
         lh = _line_height(ln)
-        h_lvl = _heading_level(txt, lh, median_h)
+        h_lvl = vn.heading_level(txt, lh, median_h)
 
         if h_lvl > 0:
             _flush()

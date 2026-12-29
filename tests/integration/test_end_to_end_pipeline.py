@@ -1684,6 +1684,20 @@ def test_us2_v130_worker_crop_padding_1024_width_and_column_cleaned_cache(
     assert p0[3] < p1[1], "Neighbor-clamped crops must not bleed into each other"
     assert p3[1] == 0 and p3[0] == 97 and p3[2] == 403 and p3[3] == 26
 
+    # Vertically slightly-overlapping X-overlapping neighbor boxes must clamp touching pad to 0
+    # while keeping full outward vertical padding and horizontal padding intact (T023)
+    overlap_boxes = [
+        (100, 100, 400, 126),  # box_h = 26 -> ideal pad_y=5, pad_x=3; bottom overlaps idx 1 -> pad_y_bot == 0
+        (100, 125, 400, 151),  # box_h = 26 -> ideal pad_y=5, pad_x=3; top overlaps idx 0 -> pad_y_top == 0
+        (500, 110, 800, 140),  # non-X-overlapping column -> MUST NOT clamp idx 0 or idx 1
+    ]
+    ov_upper = worker._compute_padded_crop_box(0, overlap_boxes, 1000, 1200)
+    ov_lower = worker._compute_padded_crop_box(1, overlap_boxes, 1000, 1200)
+    assert ov_upper == (97, 95, 403, 126), f"Upper overlapping box must clamp pad_y_bot=0: {ov_upper}"
+    assert ov_lower == (97, 125, 403, 156), f"Lower overlapping box must clamp pad_y_top=0: {ov_lower}"
+    assert ov_upper[1] < 100 and ov_upper[3] == 126
+    assert ov_lower[1] == 125 and ov_lower[3] > 151
+
     # 3. End-to-end _RealOpticalEngine.ocr_page() on 2-column page verifies padded recognition crop,
     #    unpadded bbox_pt/quad_pt, clean_ocr_line_text_vn(), and persisted column_index ordering!
     recorded_crops: list[tuple[int, int, int, int]] = []
